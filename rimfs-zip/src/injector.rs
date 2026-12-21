@@ -263,38 +263,90 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
         if use_deflate {
             #[cfg(feature = "deflate")]
             {
-                let mut uncompressed = Vec::with_capacity(size.min(16 * 1024 * 1024) as usize);
-                let mut buf = [0u8; 8192];
-                let mut src_off = 0;
-                let mut remaining = size;
-                let mut hasher = Hasher::new();
+                use miniz_oxide::{
+                    DataFormat, MZError, MZFlush, MZStatus,
+                    deflate::{core::CompressorOxide, stream::deflate},
+                };
+                use rimfs_core::errors::FsInjectorError;
 
-                while remaining > 0 {
-                    let to_read = remaining.min(buf.len() as u64) as usize;
-                    source.read_at(src_off, &mut buf[..to_read])?;
-                    hasher.update(&buf[..to_read]);
-                    uncompressed.extend_from_slice(&buf[..to_read]);
-                    src_off += to_read as u64;
-                    remaining -= to_read as u64;
-                }
-
-                let crc32 = hasher.finalize();
-                let compressed = miniz_oxide::deflate::compress_to_vec(&uncompressed, 6);
-                let comp_size = compressed.len() as u64;
-
+                // Reserve ZIP64 in LFH if the deflated output could plausibly reach the 4 GiB boundary.
+                let comp_placeholder = size.saturating_add(size / 1000 + 64);
                 let lfh_offset = self.write_local_header(
                     &file_name,
                     METHOD_DEFLATE,
                     time_dos,
                     date_dos,
-                    crc32,
-                    comp_size,
+                    0,
+                    comp_placeholder,
                     size,
                     &extra,
                 )?;
 
-                self.io.write_at(self.current_offset, &compressed)?;
-                self.current_offset += comp_size;
+                let mut compressor = alloc::boxed::Box::new(CompressorOxide::default());
+                compressor.set_format_and_level(DataFormat::Raw, 6);
+
+                let in_cap = size.min(64 * 1024).max(1) as usize;
+                let mut in_buf = alloc::vec![0u8; in_cap];
+                let mut out_buf = alloc::vec![0u8; 64 * 1024];
+                let mut src_off = 0u64;
+                let mut remaining = size;
+                let mut in_pos = 0usize;
+                let mut in_len = 0usize;
+                let mut comp_size = 0u64;
+                let mut hasher = Hasher::new();
+
+                loop {
+                    if in_pos == in_len && remaining > 0 {
+                        let to_read = remaining.min(in_buf.len() as u64) as usize;
+                        source.read_at(src_off, &mut in_buf[..to_read])?;
+                        hasher.update(&in_buf[..to_read]);
+                        src_off += to_read as u64;
+                        remaining -= to_read as u64;
+                        in_pos = 0;
+                        in_len = to_read;
+                    }
+
+                    let flush = if remaining == 0 {
+                        MZFlush::Finish
+                    } else {
+                        MZFlush::None
+                    };
+                    let res = deflate(
+                        &mut compressor,
+                        &in_buf[in_pos..in_len],
+                        &mut out_buf,
+                        flush,
+                    );
+                    in_pos += res.bytes_consumed;
+
+                    if res.bytes_written > 0 {
+                        self.io
+                            .write_at(self.current_offset, &out_buf[..res.bytes_written])?;
+                        self.current_offset += res.bytes_written as u64;
+                        comp_size += res.bytes_written as u64;
+                    }
+
+                    match res.status {
+                        Ok(MZStatus::StreamEnd) => break,
+                        Ok(MZStatus::Ok) | Err(MZError::Buf) => {
+                            if res.bytes_consumed == 0
+                                && res.bytes_written == 0
+                                && in_pos == in_len
+                                && remaining == 0
+                            {
+                                return Err(FsInjectorError::Invalid(
+                                    "Deflate stream failed to make progress",
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(FsInjectorError::Invalid("Deflate compression failed"));
+                        }
+                    }
+                }
+
+                let crc32 = hasher.finalize();
+                self.patch_local_header(lfh_offset, crc32, comp_size, size)?;
 
                 self.entries.push(ZipEntry {
                     name: file_name,
@@ -330,7 +382,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
             &extra,
         )?;
 
-        let mut buf = [0u8; 8192];
+        let mut buf = alloc::vec![0u8; size.min(64 * 1024) as usize];
         let mut remaining = size;
         let mut src_off = 0;
         let mut hasher = Hasher::new();
@@ -663,7 +715,7 @@ mod regression_tests {
             let mut damaged = rimio::MemRimIO::new(&mut storage);
             damaged.write_at(offset, &value.to_le_bytes()).unwrap();
             let mut resolver = crate::ZipResolver::try_new(&mut damaged, &meta).unwrap();
-            assert!(resolver.open_file("probe").is_err());
+            assert!(resolver.read_file("probe").is_err());
         }
         let mut damaged = rimio::MemRimIO::new(&mut good);
         damaged.write_at(central, &[0; 4]).unwrap();
@@ -700,5 +752,88 @@ mod regression_tests {
         io.write_at(central + 16, &0u32.to_le_bytes()).unwrap();
         let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
         assert!(resolver.open_file("probe").is_err());
+    }
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn deflate_streams_multi_chunk_payload_roundtrip() {
+        let meta = ZipMeta {
+            compression_method: METHOD_DEFLATE,
+            ..ZipMeta::default()
+        };
+        let mut payload = vec![0u8; 200 * 1024];
+        let mut seed = 0x1234_5678u32;
+        for (i, b) in payload.iter_mut().enumerate() {
+            if i % 512 < 256 {
+                *b = (i % 29) as u8;
+            } else {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                *b = seed as u8;
+            }
+        }
+        let mut disk = vec![0u8; 512 * 1024];
+        let mut io = rimio::MemRimIO::new(&mut disk);
+        let mut injector = ZipInjector::new(&mut io, &meta).unwrap();
+        injector
+            .write_file(
+                "big.bin",
+                &mut rimio::SliceRimIO::new(&payload),
+                payload.len() as u64,
+                &FileAttributes::new_file(),
+            )
+            .unwrap();
+        injector.flush().unwrap();
+
+        let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
+        assert_eq!(resolver.read_file("big.bin").unwrap(), payload);
+    }
+    #[test]
+    fn stored_open_file_reads_payload_in_single_pass() {
+        use core::cell::Cell;
+        struct CountingRead<'c, R> {
+            inner: R,
+            bytes_read: &'c Cell<u64>,
+        }
+        impl<R: RimRead> RimRead for CountingRead<'_, R> {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> rimio::RimIOResult {
+                self.bytes_read
+                    .set(self.bytes_read.get() + buf.len() as u64);
+                self.inner.read_at(offset, buf)
+            }
+            fn total_size(&mut self) -> rimio::RimIOResult<u64> {
+                self.inner.total_size()
+            }
+        }
+
+        let meta = ZipMeta::default();
+        let payload = vec![0xABu8; 32 * 1024];
+        let mut disk = vec![0u8; 64 * 1024];
+        {
+            let mut io = rimio::MemRimIO::new(&mut disk);
+            let mut injector = ZipInjector::new(&mut io, &meta).unwrap();
+            injector
+                .write_file(
+                    "stored.bin",
+                    &mut rimio::SliceRimIO::new(&payload),
+                    payload.len() as u64,
+                    &FileAttributes::new_file(),
+                )
+                .unwrap();
+            injector.flush().unwrap();
+        }
+
+        let bytes_read = Cell::new(0u64);
+        let mut counting = CountingRead {
+            inner: rimio::SliceRimIO::new(&disk),
+            bytes_read: &bytes_read,
+        };
+        let mut resolver = crate::ZipResolver::try_new(&mut counting, &meta).unwrap();
+        let after_index = bytes_read.get();
+        let data = resolver.read_file("stored.bin").unwrap();
+        assert_eq!(data, payload);
+        // Header (30 B) + single pass of payload (32 KiB); must be far below 2x payload.
+        let payload_io = bytes_read.get() - after_index;
+        assert!(payload_io < (payload.len() as u64) + 1024);
     }
 }

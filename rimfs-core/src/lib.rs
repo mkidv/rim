@@ -18,6 +18,8 @@ pub mod ext;
 pub mod fat;
 pub mod feature;
 pub mod filesystem;
+#[cfg(feature = "alloc")]
+pub mod filter;
 pub mod formatter;
 #[cfg(feature = "alloc")]
 pub mod injector;
@@ -47,6 +49,8 @@ pub mod traits {
 }
 
 pub use errors::*;
+#[cfg(feature = "alloc")]
+pub use filter::FsFilter;
 pub use time;
 #[cfg(feature = "alloc")]
 pub use utils::path_utils::*;

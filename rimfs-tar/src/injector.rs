@@ -203,7 +203,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<TarHandle> for TarInjector<'a, IO> {
         let gid = attr.gid.unwrap_or(0);
         self.write_header(&file_name, size, mode, uid, gid, mtime, REGTYPE, "")?;
 
-        let mut buf = [0u8; 4096];
+        let mut buf = alloc::vec![0u8; size.min(64 * 1024) as usize];
         let mut remaining = size;
         let mut src_off = 0;
 

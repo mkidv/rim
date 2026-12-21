@@ -4,6 +4,22 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+*   **Core (`rimfs-core`)**: Add generic `no_std + alloc` `FsFilter` builder (date/year ranges, path include/exclude prefixes, size bounds, attribute matching) for reusable filtering across filesystem resolvers and tooling.
+
+### Changed
+
+*   **I/O (`rimio`)**: Cap `RimWriteExt::copy_from` and `copy_from_with_progress` scratch buffer allocations to `len.min(CHUNK_SIZE)` and short-circuit zero-length copies, avoiding 1 MiB heap allocations per small file across FAT/exFAT/EXT/NTFS injectors.
+*   **ZIP (`rimfs-zip`)**:
+    *   Stream Deflate writes in bounded 64 KiB chunks directly to the output stream and patch the Local File Header afterward, eliminating full uncompressed + compressed payload buffering in RAM.
+    *   Replace eager open-time full-file CRC32 pre-reads on `Stored` entries with a single-pass `Crc32StoredReader` that validates CRC32 on the fly during sequential reads without double I/O.
+    *   Increase `Stored` write streaming buffer to 64 KiB (capped by file size).
+*   **ISO (`rimfs-iso`)**: Replace O(N²) linear file lookup in `stream_file_payloads` with an indexed `BTreeMap` lookup and reuse a single 64 KiB streaming buffer (capped by max file size) across payload writes.
+*   **TAR (`rimfs-tar`)**: Increase `write_file` streaming buffer from 4 KiB to 64 KiB (capped by file size) to reduce I/O syscall overhead on large files.
+
 ## [0.10.1] - 2026-09-13
 
 ### Fixed

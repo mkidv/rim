@@ -314,22 +314,17 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
             if comp_size != entry.uncompressed_size {
                 return Err(FsResolverError::Invalid("Stored size mismatch"));
             }
-            let mut scratch = [0u8; 8192];
-            let mut hasher = crc32fast::Hasher::new();
-            let mut done = 0u64;
-            while done < comp_size {
-                let n = (comp_size - done).min(scratch.len() as u64) as usize;
-                self.io.read_at(data_offset + done, &mut scratch[..n])?;
-                hasher.update(&scratch[..n]);
-                done += n as u64;
+            if entry.uncompressed_size == 0 {
+                if entry.crc32 != 0 {
+                    return Err(FsResolverError::Invalid("CRC32 checksum mismatch"));
+                }
+                return Ok(Box::new(rimio::SliceRimIO::new(&[])));
             }
-            if hasher.finalize() != entry.crc32 {
-                return Err(FsResolverError::Invalid("CRC32 checksum mismatch"));
-            }
-            return Ok(Box::new(ExtentRimRead::from_contiguous(
+            return Ok(Box::new(Crc32StoredReader::new(
                 &mut *self.io,
                 data_offset,
                 entry.uncompressed_size,
+                entry.crc32,
             )));
         }
 
@@ -429,6 +424,70 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
         }
 
         Err(FsResolverError::NotFound)
+    }
+}
+
+/// Single-pass zero-copy reader for Stored ZIP entries that validates CRC32 on the fly
+/// during sequential consumption without a redundant pre-read pass.
+struct Crc32StoredReader<'a, IO: RimRead + ?Sized> {
+    io: &'a mut IO,
+    data_offset: u64,
+    size: u64,
+    expected_crc32: u32,
+    hasher: crc32fast::Hasher,
+    hashed_pos: u64,
+    verified: bool,
+}
+
+impl<'a, IO: RimRead + ?Sized> Crc32StoredReader<'a, IO> {
+    fn new(io: &'a mut IO, data_offset: u64, size: u64, expected_crc32: u32) -> Self {
+        Self {
+            io,
+            data_offset,
+            size,
+            expected_crc32,
+            hasher: crc32fast::Hasher::new(),
+            hashed_pos: 0,
+            verified: false,
+        }
+    }
+}
+
+impl<'a, IO: RimRead + ?Sized> RimRead for Crc32StoredReader<'a, IO> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(RimIOError::OutOfBounds)?;
+        if end > self.size {
+            return Err(RimIOError::OutOfBounds);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        let phys = self
+            .data_offset
+            .checked_add(offset)
+            .ok_or(RimIOError::OutOfBounds)?;
+        self.io.read_at(phys, buf)?;
+
+        if !self.verified && offset <= self.hashed_pos && end > self.hashed_pos {
+            let skip = (self.hashed_pos - offset) as usize;
+            self.hasher.update(&buf[skip..]);
+            self.hashed_pos = end;
+            if self.hashed_pos == self.size {
+                if self.hasher.clone().finalize() != self.expected_crc32 {
+                    return Err(RimIOError::Invalid("CRC32 checksum mismatch"));
+                }
+                self.verified = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn total_size(&mut self) -> RimIOResult<u64> {
+        Ok(self.size)
     }
 }
 

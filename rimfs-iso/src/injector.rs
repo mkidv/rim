@@ -11,7 +11,7 @@ use zerocopy::IntoBytes;
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
-use alloc::{format, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, vec, vec::Vec};
 
 use crate::layout::IsoLayoutPlan;
 use crate::meta::IsoMeta;
@@ -656,7 +656,27 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
         &mut self,
         node: &mut FsNode<'_>,
         plan: &IsoLayoutPlan,
+    ) -> FsInjectorResult<()> {
+        let file_map: BTreeMap<&str, (u32, u64)> = plan
+            .files
+            .iter()
+            .filter(|f| !f.is_symlink)
+            .map(|f| (f.path.as_str(), (f.lba, f.size)))
+            .collect();
+        if file_map.is_empty() {
+            return Ok(());
+        }
+        let max_size = file_map.values().map(|&(_, sz)| sz).max().unwrap_or(0);
+        let mut buf = vec![0u8; max_size.min(64 * 1024) as usize];
+        self.stream_file_payloads_inner(node, &file_map, "", &mut buf)
+    }
+
+    fn stream_file_payloads_inner(
+        &mut self,
+        node: &mut FsNode<'_>,
+        file_map: &BTreeMap<&str, (u32, u64)>,
         cur_path: &str,
+        buf: &mut [u8],
     ) -> FsInjectorResult<()> {
         match node {
             FsNode::File { name, source, .. } => {
@@ -666,15 +686,10 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
                     format!("{}/{}", cur_path, name)
                 };
 
-                if let Some(planned_file) = plan
-                    .files
-                    .iter()
-                    .find(|f| f.path == full_path && !f.is_symlink)
-                {
-                    let mut buf = [0u8; 8192];
-                    let mut remaining = planned_file.size;
+                if let Some(&(lba, size)) = file_map.get(full_path.as_str()) {
+                    let mut remaining = size;
                     let mut src_off = 0;
-                    let mut dst_off = planned_file.lba as u64 * ISO_SECTOR_SIZE as u64;
+                    let mut dst_off = lba as u64 * ISO_SECTOR_SIZE as u64;
 
                     while remaining > 0 {
                         let to_read = remaining.min(buf.len() as u64) as usize;
@@ -693,12 +708,12 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
                     format!("{}/{}", cur_path, name)
                 };
                 for child in children {
-                    self.stream_file_payloads(child, plan, &sub_path)?;
+                    self.stream_file_payloads_inner(child, file_map, &sub_path, buf)?;
                 }
             }
             FsNode::Container { children, .. } => {
                 for child in children {
-                    self.stream_file_payloads(child, plan, cur_path)?;
+                    self.stream_file_payloads_inner(child, file_map, cur_path, buf)?;
                 }
             }
             _ => {}
@@ -711,7 +726,21 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
         resolver: &mut dyn FsTreeResolver,
         plan: &IsoLayoutPlan,
     ) -> FsInjectorResult<()> {
+        let max_size = plan
+            .files
+            .iter()
+            .filter(|f| !f.is_symlink)
+            .map(|f| f.size)
+            .max()
+            .unwrap_or(0);
+        if max_size == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; max_size.min(64 * 1024) as usize];
         for planned_file in plan.files.iter().filter(|file| !file.is_symlink) {
+            if planned_file.size == 0 {
+                continue;
+            }
             let source_path =
                 planned_file
                     .source_path
@@ -720,7 +749,6 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
                         "Missing resolver source path for planned ISO file",
                     ))?;
             let mut source = resolver.open_file(source_path)?;
-            let mut buf = [0u8; 8192];
             let mut remaining = planned_file.size;
             let mut src_off = 0;
             let mut dst_off = planned_file.lba as u64 * ISO_SECTOR_SIZE as u64;
@@ -766,7 +794,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
     fn inject_tree(&mut self, node: &mut FsNode<'_>) -> FsInjectorResult {
         let plan = IsoLayoutPlan::build(node, self.meta)?;
         self.write_plan(&plan)?;
-        self.stream_file_payloads(node, &plan, "")?;
+        self.stream_file_payloads(node, &plan)?;
         self.io.flush()?;
         Ok(())
     }

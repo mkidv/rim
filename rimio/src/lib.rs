@@ -493,13 +493,17 @@ pub trait RimWriteExt: RimWrite {
         dest_offset: u64,
         len: u64,
     ) -> RimIOResult {
+        if len == 0 {
+            return Ok(());
+        }
         #[cfg(feature = "alloc")]
         {
             #[cfg(feature = "std")]
             const CHUNK_SIZE: usize = 1024 * 1024;
             #[cfg(not(feature = "std"))]
             const CHUNK_SIZE: usize = 64 * 1024;
-            let mut buf = alloc::vec![0u8; CHUNK_SIZE];
+            let buf_len = len.min(CHUNK_SIZE as u64) as usize;
+            let mut buf = alloc::vec![0u8; buf_len];
             self.copy_from_using_buffer(src, src_offset, dest_offset, len, &mut buf)
         }
         #[cfg(not(feature = "alloc"))]
@@ -518,6 +522,9 @@ pub trait RimWriteExt: RimWrite {
         mut len: u64,
         mut on_progress: F,
     ) -> RimIOResult {
+        if len == 0 {
+            return Ok(());
+        }
         #[cfg(feature = "std")]
         const CHUNK_SIZE: usize = 1024 * 1024;
         #[cfg(all(feature = "alloc", not(feature = "std")))]
@@ -526,7 +533,7 @@ pub trait RimWriteExt: RimWrite {
         const CHUNK_SIZE: usize = BLOCK_BUF_SIZE;
 
         #[cfg(feature = "alloc")]
-        let mut buf = alloc::vec![0u8; CHUNK_SIZE];
+        let mut buf = alloc::vec![0u8; len.min(CHUNK_SIZE as u64) as usize];
         #[cfg(not(feature = "alloc"))]
         let mut buf = [0u8; BLOCK_BUF_SIZE];
 
