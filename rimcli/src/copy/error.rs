@@ -3,6 +3,7 @@
 //! Copy operation error types and policy violations.
 
 use rimfs_core::errors::{FsInjectorError, FsResolverError};
+use rimfs_core::vfs::FsVfsError;
 use std::fmt;
 
 #[derive(Debug)]
@@ -14,6 +15,10 @@ pub enum CopyError {
     Injector {
         path: String,
         source: FsInjectorError,
+    },
+    Vfs {
+        path: String,
+        source: FsVfsError,
     },
     CaseCollision {
         directory: String,
@@ -39,6 +44,9 @@ impl fmt::Display for CopyError {
             }
             Self::Injector { path, source } => {
                 write!(f, "Injector error at '{path}': {source}")
+            }
+            Self::Vfs { path, source } => {
+                write!(f, "VFS error at '{path}': {source}")
             }
             Self::CaseCollision {
                 directory,
@@ -67,6 +75,7 @@ impl std::error::Error for CopyError {
         match self {
             Self::Resolver { source, .. } => Some(source),
             Self::Injector { source, .. } => Some(source),
+            Self::Vfs { source, .. } => Some(source),
             Self::IO(e) => Some(e),
             _ => None,
         }

@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-//! CLI command to verify filesystem and partition table integrity.
+//! CLI command to verify filesystem and partition table integrity (strictly read-only).
 
-use anyhow::Context;
-use colored::Colorize;
-use rimfs::{FsChecker, core::checker::ReportDisplayOpts, exfat::*, ext::*, fat::*, ntfs::*};
-use rimimg::ImageFormat;
-use rimio::RimIO;
-use rimio::prelude::StdRimIO;
 use std::path::PathBuf;
-use tempfile::NamedTempFile;
 
-use crate::commands::convert::{format_from_path, unwrap_file_with_progress};
+use colored::Colorize;
+use rimfs::core::checker::ReportDisplayOpts;
+
+use crate::session::{DiskSession, SessionMode};
 
 pub fn run(image: PathBuf, _verbose: u8) -> anyhow::Result<()> {
     println!(
@@ -19,167 +15,59 @@ pub fn run(image: PathBuf, _verbose: u8) -> anyhow::Result<()> {
         format!("🔍 Checking disk image: {}", image.display()).bold()
     );
 
-    let format = format_from_path(&image).unwrap_or(ImageFormat::Raw);
-
-    let (_tmp_file, check_path) = if format == ImageFormat::Raw {
-        (None, image)
-    } else {
-        println!("Physical unwrap of {} format...", format);
-        let tmp = NamedTempFile::new().context("Failed to create temp file for unwrapping")?;
-        let tmp_path = tmp.path().to_path_buf();
-
-        unwrap_file_with_progress(&image, &tmp_path, format, |_, _| {})?;
-
-        (Some(tmp), tmp_path)
-    };
-
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&check_path)?;
-
-    let mut io = StdRimIO::new(&mut file);
-
-    let scan = rimpart::scan_disk_with_sector(&mut io, 512)
-        .map_err(|e| anyhow::anyhow!("Failed to scan disk: {}", e))?;
-
+    let session = DiskSession::open(&image, SessionMode::ReadOnly)?;
     println!(
-        "Sector size: {}  MBR: {:?}  GPT: {}",
-        scan.sector_size,
-        scan.mbr_kind,
-        if scan.gpt_header.is_some() {
-            "present".green()
-        } else {
-            "absent".yellow()
-        }
+        "Container: {}  Scheme: {}",
+        format!("{:?}", session.container_format()).cyan(),
+        session.scheme_name().green()
     );
 
+    let partitions = session.summarize_partitions()?;
     let mut has_errors = false;
 
-    for (i, p) in scan.partitions.iter().enumerate() {
-        println!("#{} {:?} ({}–{})", i, p.name, p.start_lba, p.end_lba);
+    for p in &partitions {
+        let label = if p.name.is_empty() {
+            p.kind.as_str()
+        } else {
+            p.name.as_str()
+        };
+        println!(
+            "#{} {:?} (start LBA {}, {} bytes)",
+            p.index, label, p.start_lba, p.size_bytes
+        );
 
-        let offset = p.start_lba * 512;
-        io.set_offset(offset);
-
-        if let Ok(meta) = NtfsMeta::from_io(&mut io) {
-            println!("Detected {} on partition {}", "NTFS".cyan(), i);
-            let mut checker = NtfsChecker::new(&mut io, &meta);
-            match checker.check_all() {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        report.display_with(ReportDisplayOpts {
-                            prefix: "    ",
-                            ..Default::default()
-                        })
-                    );
-                    if report.has_error() {
-                        println!("❌ Partition {} has errors!", i);
-                        has_errors = true;
-                    } else {
-                        println!("✅ Partition {} is clean.", i);
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Error running checker: {}", e);
-                    has_errors = true;
-                }
-            }
-            continue;
-        }
-
-        if let Ok(meta) = ExFatMeta::from_io(&mut io) {
-            println!("Detected {} on partition {}", "ExFAT".cyan(), i);
-            let mut checker = ExFatChecker::new(&mut io, &meta);
-            match checker.check_all() {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        report.display_with(ReportDisplayOpts {
-                            prefix: "    ",
-                            ..Default::default()
-                        })
-                    );
-                    if report.has_error() {
-                        println!("❌ Partition {} has errors!", i);
-                        has_errors = true;
-                    } else {
-                        println!("✅ Partition {} is clean.", i);
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Error running checker: {}", e);
-                    has_errors = true;
-                }
-            }
-            continue;
-        }
-
-        if let Ok(meta) = ExtMeta::from_io(&mut io) {
-            println!("Detected {} on partition {}", "Ext4".cyan(), i);
-            let mut checker = ExtChecker::new(&mut io, &meta);
-            match checker.check_all() {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        report.display_with(ReportDisplayOpts {
-                            prefix: "    ",
-                            ..Default::default()
-                        })
-                    );
-                    if report.has_error() {
-                        println!("❌ Partition {} has errors!", i);
-                        has_errors = true;
-                    } else {
-                        println!("✅ Partition {} is clean.", i);
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Error running checker: {}", e);
-                    has_errors = true;
-                }
-            }
-            continue;
-        }
-
-        if let Ok(meta) = FatMeta::from_io(&mut io) {
-            let fs_type = if meta.use_integrity {
-                "RimFAT"
-            } else {
-                "FAT32"
-            };
-            println!("Detected {} on partition {}", fs_type.cyan(), i);
-
-            let mut checker = FatChecker::new(&mut io, &meta);
-            match checker.check_all() {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        report.display_with(ReportDisplayOpts {
-                            prefix: "    ",
-                            ..Default::default()
-                        })
-                    );
-                    if report.has_error() {
-                        println!("❌ Partition {} has errors!", i);
-                        has_errors = true;
-                    } else {
-                        println!("✅ Partition {} is clean.", i);
-                    }
-                }
-                Err(e) => {
-                    println!("❌ Error running checker: {}", e);
-                    has_errors = true;
-                }
-            }
+        if p.fs_identifier == "Raw / Unknown" {
+            println!("Partition #{} is not a recognized filesystem.", p.index);
             continue;
         }
 
         println!(
-            "Partition {} is not a recognized FAT/RimFAT/ExFAT/Ext4/NTFS volume.",
-            i
+            "Detected {} on partition #{}",
+            p.fs_identifier.cyan(),
+            p.index
         );
+
+        match session.check_partition(Some(p.index)) {
+            Ok(report) => {
+                println!(
+                    "{}",
+                    report.display_with(ReportDisplayOpts {
+                        prefix: "    ",
+                        ..Default::default()
+                    })
+                );
+                if report.has_error() {
+                    println!("❌ Partition #{} has errors!", p.index);
+                    has_errors = true;
+                } else {
+                    println!("✅ Partition #{} is clean.", p.index);
+                }
+            }
+            Err(e) => {
+                println!("❌ Error running checker: {e}");
+                has_errors = true;
+            }
+        }
     }
 
     if has_errors {

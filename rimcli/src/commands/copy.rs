@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! CLI command to copy files between host and disk image filesystems.
+//! CLI command to copy files between host and disk image filesystems via unified VFS.
 
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -10,11 +10,10 @@ use anyhow::Context;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use rimfs::core::resolver::FsTreeResolver;
-use rimfs::core::{StdInjector, StdOverwritePolicy, StdResolver};
-use rimfs::{exfat, ext, fat, iso, ntfs, tar, zip};
+use rimfs::core::StdOverwritePolicy;
+use rimfs::core::vfs::{FsVfs, StdVfs, VfsAsResolver};
 use rimio::RimIO;
-use rimio::prelude::{OverlayRimIO, StdRimIO};
+use rimio::prelude::{BoundedRimIO, OverlayRimIO, StdRimIO};
 
 use crate::copy::dry_run::DryRunStdInjector;
 use crate::copy::endpoint::CopyEndpoint;
@@ -24,7 +23,7 @@ use crate::copy::options::{
 };
 use crate::copy::progress::CopyEvent;
 use crate::copy::report::CopyReport;
-use crate::copy::subpath::SubpathInjector;
+use crate::copy::vfs_engine::copy_vfs;
 use crate::ui::format::pretty_bytes;
 
 #[derive(Debug, Clone, Copy)]
@@ -49,7 +48,7 @@ pub fn run(
     let src_endpoint = CopyEndpoint::parse(&source)?;
     let dst_endpoint = CopyEndpoint::parse(&destination)?;
 
-    // Define precedence between endpoint internal path and legacy `--src-path`
+    // Precedence between endpoint internal path and legacy `--src-path`
     let effective_src = if src_endpoint.internal_path != "/" && src_path != "/" {
         if src_endpoint.internal_path != src_path {
             anyhow::bail!(
@@ -85,7 +84,7 @@ pub fn run(
         overwrite_policy,
         detect_case_collisions: !no_detect_case_collisions,
         destination_case_sensitive: true,
-        destination_supports_replace: false,
+        destination_supports_replace: true,
     };
 
     if !quiet {
@@ -146,6 +145,7 @@ pub fn run(
         _ => {}
     };
 
+    // Case 1: Host directory source
     if src_endpoint.host_path.is_dir() {
         if src_endpoint.partition.is_some() {
             anyhow::bail!(
@@ -153,7 +153,7 @@ pub fn run(
                 src_endpoint.host_path.display()
             );
         }
-        let mut resolver = StdResolver::new();
+        let mut src_vfs = StdVfs::new();
         let src_str = src_endpoint.host_path.to_string_lossy().to_string();
         let resolved_src = if effective_src == "/" {
             format!("{src_str}/*")
@@ -164,7 +164,7 @@ pub fn run(
         };
         let (report, stats) = dispatch_destination(
             &dst_endpoint,
-            &mut resolver,
+            &mut src_vfs,
             &resolved_src,
             &options,
             dry_run,
@@ -174,7 +174,7 @@ pub fn run(
         return Ok(());
     }
 
-    // Source is a file: open read-only
+    // Case 2: Source file — probe as disk image / archive via FsRegistry, else fallback to host file
     let mut file = OpenOptions::new()
         .read(true)
         .write(false)
@@ -194,133 +194,63 @@ pub fn run(
         )
     })?;
 
-    // Partition selection contract
-    resolve_partition(
+    let (part_offset, part_len) = resolve_partition_bounds(
         &mut image_io,
         &src_endpoint.host_path,
         src_endpoint.partition,
     )?;
 
-    let raw_len = image_io.raw_len();
+    let hint = src_endpoint
+        .host_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let registry = rimfs::default_registry();
 
-    let (report, stats) = if let Ok(meta) = ext::ExtMeta::from_io(&mut image_io) {
-        let mut resolver = ext::ExtResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if let Ok(meta) = ntfs::NtfsMeta::from_io(&mut image_io) {
-        let mut resolver = ntfs::NtfsResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if let Ok(meta) = exfat::ExFatMeta::from_io(&mut image_io) {
-        let mut resolver = exfat::ExFatResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if let Ok(meta) = fat::FatMeta::from_io(&mut image_io) {
-        let mut resolver = fat::FatResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if src_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
-    {
-        let meta = tar::TarMeta::new(raw_len, None)?;
-        let mut resolver = tar::TarResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if src_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-    {
-        let meta = zip::ZipMeta::new(raw_len, None)?;
-        let mut resolver = zip::ZipResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if src_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
-    {
-        let meta = iso::IsoMeta::new(raw_len, None)?;
-        let mut resolver = iso::IsoResolver::new(&mut image_io, &meta);
-        dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &effective_src,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?
-    } else if src_endpoint.is_explicit_image {
-        anyhow::bail!(
-            "Source '{}' was specified as an image or partition, but no recognized filesystem or archive was found",
-            src_endpoint.host_path.display()
-        );
-    } else {
-        // Fallback: single regular host file
-        let mut resolver = StdResolver::new();
-        let src_file_str = src_endpoint.host_path.to_string_lossy().to_string();
-        let (report, stats) = dispatch_destination(
-            &dst_endpoint,
-            &mut resolver,
-            &src_file_str,
-            &options,
-            dry_run,
-            Some(&mut progress_callback),
-        )?;
-        finish_report(report, quiet, pb, dry_run, stats);
-        return Ok(());
-    };
-
-    finish_report(report, quiet, pb, dry_run, stats);
-    Ok(())
+    let bounded = BoundedRimIO::new(&mut image_io, part_offset, part_len);
+    match registry.open_read(Box::new(bounded), hint.as_deref()) {
+        Ok(mut src_vfs) => {
+            let (report, stats) = dispatch_destination(
+                &dst_endpoint,
+                src_vfs.as_mut(),
+                &effective_src,
+                &options,
+                dry_run,
+                Some(&mut progress_callback),
+            )?;
+            finish_report(report, quiet, pb, dry_run, stats);
+            Ok(())
+        }
+        Err(_) if src_endpoint.is_explicit_image => {
+            anyhow::bail!(
+                "Source '{}' was specified as an image or partition, but no recognized filesystem or archive was found",
+                src_endpoint.host_path.display()
+            );
+        }
+        Err(_) => {
+            // Fallback: single regular host file
+            let mut src_vfs = StdVfs::new();
+            let src_file_str = src_endpoint.host_path.to_string_lossy().to_string();
+            let (report, stats) = dispatch_destination(
+                &dst_endpoint,
+                &mut src_vfs,
+                &src_file_str,
+                &options,
+                dry_run,
+                Some(&mut progress_callback),
+            )?;
+            finish_report(report, quiet, pb, dry_run, stats);
+            Ok(())
+        }
+    }
 }
 
-fn resolve_partition(
+fn resolve_partition_bounds(
     io: &mut dyn RimIO,
     path: &Path,
     partition_selector: Option<usize>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(u64, u64)> {
+    let total_len = io.total_size().unwrap_or(0);
     match rimpart::scan_disk_with_sector(io, 512) {
         Ok(scan) if !scan.partitions.is_empty() => {
             if let Some(idx) = partition_selector {
@@ -332,15 +262,11 @@ fn resolve_partition(
                     );
                 }
                 let part = &scan.partitions[idx - 1];
-                io.set_offset(part.start_lba * scan.sector_size);
-                Ok(())
+                Ok((part.start_lba * scan.sector_size, part.size_bytes))
             } else if scan.partitions.len() == 1 {
-                // 1 partition + no selector -> automatically select partition 1
                 let part = &scan.partitions[0];
-                io.set_offset(part.start_lba * scan.sector_size);
-                Ok(())
+                Ok((part.start_lba * scan.sector_size, part.size_bytes))
             } else {
-                // 2+ partitions + no selector -> fail deterministically and list available partitions
                 let mut parts_desc = Vec::new();
                 for (i, p) in scan.partitions.iter().enumerate() {
                     let num = i + 1;
@@ -364,37 +290,35 @@ fn resolve_partition(
             }
         }
         Ok(_) => {
-            // 0 partitions -> treat as raw/unpartitioned filesystem
             if let Some(idx) = partition_selector {
                 anyhow::bail!(
                     "Partition {idx} was specified, but image '{}' contains no partition table (image is unpartitioned)",
                     path.display()
                 );
             }
-            Ok(())
+            Ok((0, total_len))
         }
         Err(_) => {
-            // Not a partitioned disk (e.g. bare filesystem or archive)
             if let Some(idx) = partition_selector {
                 anyhow::bail!(
                     "Partition {idx} was specified, but image '{}' does not have a valid partition table",
                     path.display()
                 );
             }
-            Ok(())
+            Ok((0, total_len))
         }
     }
 }
 
 fn dispatch_destination(
     dst_endpoint: &CopyEndpoint,
-    resolver: &mut dyn FsTreeResolver,
+    src_vfs: &mut dyn FsVfs,
     src_path: &str,
     options: &CopyOptions,
     is_dry_run: bool,
     progress: Option<&mut dyn FnMut(CopyEvent<'_>)>,
 ) -> anyhow::Result<(CopyReport, Option<SparseStats>)> {
-    // If destination does not exist or is a directory (and not an explicit image): use Host injector
+    // Host directory destination
     if !dst_endpoint.is_explicit_image
         && (!dst_endpoint.host_path.exists() || dst_endpoint.host_path.is_dir())
     {
@@ -413,52 +337,40 @@ fn dispatch_destination(
                 .join(dst_endpoint.internal_path.trim_start_matches('/'))
         };
 
-        let std_policy = match options.overwrite_policy {
-            OverwritePolicy::Replace => StdOverwritePolicy::Replace,
-            OverwritePolicy::Error => StdOverwritePolicy::Error,
-            OverwritePolicy::Skip => StdOverwritePolicy::Skip,
-        };
+        if is_dry_run {
+            let std_policy = match options.overwrite_policy {
+                OverwritePolicy::Replace => StdOverwritePolicy::Replace,
+                OverwritePolicy::Error => StdOverwritePolicy::Error,
+                OverwritePolicy::Skip => StdOverwritePolicy::Skip,
+            };
+            let mut opts = options.clone();
+            opts.destination_case_sensitive = cfg!(unix) && !cfg!(target_os = "macos");
+            opts.destination_supports_replace = true;
 
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = cfg!(unix) && !cfg!(target_os = "macos");
-        opts.destination_supports_replace = true;
-
-        let report = if is_dry_run {
+            let mut bridge = VfsAsResolver(src_vfs);
             let mut injector =
                 DryRunStdInjector::new(&target_dir).with_overwrite_policy(std_policy);
-            let mut report = copy_tree(resolver, &mut injector, src_path, &opts, progress)
+            let mut report = copy_tree(&mut bridge, &mut injector, src_path, &opts, progress)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let skipped = injector.skipped_count();
             report.files_copied = report.files_copied.saturating_sub(skipped);
             report.files_skipped += skipped;
-            report
-        } else {
-            let mut injector = StdInjector::new(&target_dir)
-                .with_context(|| {
-                    format!(
-                        "Failed to initialize StdInjector at '{}'",
-                        target_dir.display()
-                    )
-                })?
-                .with_overwrite_policy(std_policy);
-            let mut report = copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let skipped = injector.skipped_count();
-            report.files_copied = report.files_copied.saturating_sub(skipped);
-            report.files_skipped += skipped;
-            report
-        };
+            return Ok((report, None));
+        }
 
+        std::fs::create_dir_all(&target_dir).with_context(|| {
+            format!(
+                "Failed to create destination directory '{}'",
+                target_dir.display()
+            )
+        })?;
+        let mut dst_vfs = StdVfs::rooted_mut(&target_dir);
+        let report = copy_vfs(src_vfs, &mut dst_vfs, src_path, "/", options, progress)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         return Ok((report, None));
     }
 
-    // Destination is an existing file or explicit image
-    if options.overwrite_policy == OverwritePolicy::Replace {
-        anyhow::bail!(
-            "In-place entry replacement ('--overwrite replace') is unsupported on filesystem images; supported only on Host destinations"
-        );
-    }
-
+    // Image / archive destination
     if !dst_endpoint.host_path.exists() {
         anyhow::bail!(
             "Destination image file '{}' does not exist",
@@ -480,171 +392,67 @@ fn dispatch_destination(
     let mut std_io = StdRimIO::new(&mut file);
     let mut image_io = rimimg::open_image_io(&mut std_io)?;
     let raw_len = image_io.raw_len();
+    let hint = dst_endpoint
+        .host_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let registry = rimfs::default_registry();
 
     if is_dry_run {
         let mut cow_io = OverlayRimIO::new(&mut image_io, raw_len);
-        resolve_partition(&mut cow_io, &dst_endpoint.host_path, dst_endpoint.partition)?;
-        let report = dispatch_image_fs(
-            dst_endpoint,
-            raw_len,
-            &mut cow_io,
-            resolver,
-            src_path,
-            options,
-            progress,
-        )?;
+        let (off, len) =
+            resolve_partition_bounds(&mut cow_io, &dst_endpoint.host_path, dst_endpoint.partition)?;
+        let report = {
+            let bounded = BoundedRimIO::new(&mut cow_io, off, len);
+            let mut dst_vfs = registry
+                .open_mut(Box::new(bounded), hint.as_deref())
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Destination file '{}' is not a recognized or supported filesystem image: {e}",
+                        dst_endpoint.host_path.display()
+                    )
+                })?;
+            copy_vfs(
+                src_vfs,
+                dst_vfs.as_mut(),
+                src_path,
+                &dst_endpoint.internal_path,
+                options,
+                progress,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+        };
         let stats = Some(SparseStats {
             allocated_bytes: cow_io.allocated_bytes(),
             allocated_pages: cow_io.allocated_pages(),
         });
         Ok((report, stats))
     } else {
-        resolve_partition(
+        let (off, len) = resolve_partition_bounds(
             &mut image_io,
             &dst_endpoint.host_path,
             dst_endpoint.partition,
         )?;
-        let report = dispatch_image_fs(
-            dst_endpoint,
-            raw_len,
-            &mut image_io,
-            resolver,
+        let bounded = BoundedRimIO::new(&mut image_io, off, len);
+        let mut dst_vfs = registry
+            .open_mut(Box::new(bounded), hint.as_deref())
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Destination file '{}' is not a recognized or supported filesystem image: {e}",
+                    dst_endpoint.host_path.display()
+                )
+            })?;
+        let report = copy_vfs(
+            src_vfs,
+            dst_vfs.as_mut(),
             src_path,
+            &dst_endpoint.internal_path,
             options,
             progress,
-        )?;
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok((report, None))
-    }
-}
-
-fn dispatch_image_fs(
-    dst_endpoint: &CopyEndpoint,
-    raw_len: u64,
-    io: &mut dyn RimIO,
-    resolver: &mut dyn FsTreeResolver,
-    src_path: &str,
-    options: &CopyOptions,
-    progress: Option<&mut dyn FnMut(CopyEvent<'_>)>,
-) -> anyhow::Result<CopyReport> {
-    let subpath = &dst_endpoint.internal_path;
-
-    if let Ok(meta) = ext::ExtMeta::from_io(io) {
-        let mut injector = ext::ExtInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = true;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if let Ok(meta) = ntfs::NtfsMeta::from_io(io) {
-        let mut injector = ntfs::NtfsInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = false;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if let Ok(meta) = exfat::ExFatMeta::from_io(io) {
-        let mut injector = exfat::ExFatInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = false;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if let Ok(meta) = fat::FatMeta::from_io(io) {
-        let mut injector = fat::FatInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = false;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if dst_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("tar"))
-        || tar::TarMeta::new(raw_len, None).is_ok()
-    {
-        let meta = tar::TarMeta::new(raw_len, None)?;
-        let mut injector = tar::TarInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = true;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if dst_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-        || zip::ZipMeta::new(raw_len, None).is_ok()
-    {
-        let meta = zip::ZipMeta::new(raw_len, None)?;
-        let mut injector = zip::ZipInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = true;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else if dst_endpoint
-        .host_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("iso"))
-        || iso::IsoMeta::new(raw_len, None).is_ok()
-    {
-        let meta = iso::IsoMeta::new(raw_len, None)?;
-        let mut injector = iso::IsoInjector::new(io, &meta)?;
-        let mut opts = options.clone();
-        opts.destination_case_sensitive = false;
-        opts.destination_supports_replace = false;
-        if subpath != "/" {
-            let mut sub_injector = SubpathInjector::new(&mut injector, subpath);
-            copy_tree(resolver, &mut sub_injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        } else {
-            copy_tree(resolver, &mut injector, src_path, &opts, progress)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }
-    } else {
-        anyhow::bail!(
-            "Destination file '{}' is not a recognized or supported filesystem image",
-            dst_endpoint.host_path.display()
-        );
     }
 }
 
