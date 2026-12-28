@@ -804,6 +804,28 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExtResolver<'a, IO> {
 }
 
 impl<'a, IO: RimRead + ?Sized> ExtResolver<'a, IO> {
+    pub(crate) fn stat_dir_entries(
+        &mut self,
+        path: &str,
+    ) -> FsResolverResult<Vec<(String, FileAttributes, Option<u64>)>> {
+        let (is_dir, inode, _) = self.resolve_entry_info(path)?;
+        crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
+
+        let entries = self.read_dir_entries(inode)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let inode_buf = self.read_inode(entry.inode)?;
+            let attr = self.parse_attributes(&inode_buf, entry.is_dir());
+            let size = if attr.is_dir() {
+                None
+            } else {
+                Some(self.inode_size(&inode_buf))
+            };
+            out.push((entry.name, attr, size));
+        }
+        Ok(out)
+    }
+
     /// Parse file attributes from inode buffer
     fn parse_attributes(&self, inode_buf: &[u8], is_dir: bool) -> FileAttributes {
         let inode = ExtInodeHeader::ref_from_prefix(inode_buf)

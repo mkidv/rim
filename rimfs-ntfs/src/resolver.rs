@@ -392,6 +392,59 @@ impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
             .unwrap_or_default())
     }
 
+    pub(crate) fn stat_dir_entries(
+        &mut self,
+        path: &str,
+    ) -> FsResolverResult<Vec<(String, FileAttributes, Option<u64>)>> {
+        let (found, mft_num, _) = self.resolve_path_internal(path)?;
+        crate::ensure!(found, FsResolverError::NotFound);
+
+        let raw_entries = self.read_directory_entries(mft_num)?;
+        let mut out = Vec::with_capacity(raw_entries.len());
+        for (name, child_mft, _cached_attr) in raw_entries {
+            let record = self.read_mft_record(child_mft)?;
+            let view = MftRecordView::new(&record)
+                .map_err(|_| FsResolverError::Invalid("Failed to parse MFT record"))?;
+            let is_dir = view.is_dir();
+            let mut attr = if is_dir {
+                FileAttributes::new_dir()
+            } else {
+                FileAttributes::new_file()
+            };
+            if let Ok(Some(std_info_attr)) = view.find(NtfsAttributeType::StandardInformation)
+                && let Ok(AttrView::Resident { value, .. }) = std_info_attr.as_view()
+                && let Ok((std_info, _)) = StandardInformationHeader::ref_from_prefix(value)
+            {
+                let flags = NtfsFileAttributes::from_bits_truncate(std_info.file_attributes.get());
+                attr.read_only = flags.contains(NtfsFileAttributes::READ_ONLY);
+                attr.hidden = flags.contains(NtfsFileAttributes::HIDDEN);
+                attr.system = flags.contains(NtfsFileAttributes::SYSTEM);
+                attr.archive = flags.contains(NtfsFileAttributes::ARCHIVE);
+                attr.created =
+                    crate::utils::ntfs_time_to_offset_date_time(std_info.creation_time.get());
+                attr.modified =
+                    crate::utils::ntfs_time_to_offset_date_time(std_info.modification_time.get());
+                attr.accessed =
+                    crate::utils::ntfs_time_to_offset_date_time(std_info.access_time.get());
+            }
+            let size = if is_dir {
+                None
+            } else {
+                let sz = match view.find(NtfsAttributeType::Data) {
+                    Ok(Some(data_attr)) => match data_attr.as_view() {
+                        Ok(AttrView::Resident { value, .. }) => value.len() as u64,
+                        Ok(AttrView::NonResident { data_size, .. }) => data_size,
+                        Err(_) => 0,
+                    },
+                    _ => 0,
+                };
+                Some(sz)
+            };
+            out.push((name, attr, size));
+        }
+        Ok(out)
+    }
+
     fn parse_entries_from_node_header(
         &self,
         buf: &[u8],

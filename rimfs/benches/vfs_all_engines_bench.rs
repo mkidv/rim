@@ -291,7 +291,18 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("EXT4/Vfs_read_dir_entries", |b| {
+        group.bench_function("EXT4/Resolver_N+1", |b| {
+            b.iter(|| {
+                let mut io = SliceRimIO::new(&disk);
+                let mut r = ExtResolver::new(&mut io, &meta);
+                let names = r.read_dir("/data").unwrap();
+                for n in &names {
+                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                }
+                names.len()
+            });
+        });
+        group.bench_function("EXT4/Vfs_single_pass", |b| {
             b.iter(|| {
                 let mut vfs = ExtVfs::new(SliceRimIO::new(&disk), meta.clone());
                 vfs.read_dir_entries("/data").unwrap().len()
@@ -311,7 +322,18 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("NTFS/Vfs_read_dir_entries", |b| {
+        group.bench_function("NTFS/Resolver_N+1", |b| {
+            b.iter(|| {
+                let mut io = SliceRimIO::new(&disk);
+                let mut r = NtfsResolver::new(&mut io, &meta);
+                let names = r.read_dir("/data").unwrap();
+                for n in &names {
+                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                }
+                names.len()
+            });
+        });
+        group.bench_function("NTFS/Vfs_single_pass", |b| {
             b.iter(|| {
                 let mut vfs = NtfsVfs::new(SliceRimIO::new(&disk), meta.clone());
                 vfs.read_dir_entries("/data").unwrap().len()

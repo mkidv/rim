@@ -16,7 +16,6 @@ use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::FsTreeResolver;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
-use crate::core::utils::path_utils::join_paths;
 use crate::core::vfs::{
     AbortOutcome, DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState,
     ProbeMatch, VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
@@ -124,23 +123,15 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
 
     fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
         self.guard.ensure_not_poisoned()?;
-        // Reuse a single NtfsResolver (with MFT & dir B-tree cache) across the listing.
         let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-        let names = resolver.read_dir(path)?;
-        let mut entries = Vec::with_capacity(names.len());
-        for name in names {
-            let child = join_paths(path, &name);
-            let attr = resolver.read_attributes(&child)?;
-            let stat = if attr.is_dir() {
-                VfsStat::new_dir(attr)
-            } else {
-                let mut f = resolver.open_file(&child)?;
-                let size = f.total_size().map_err(FsVfsError::IO)?;
-                VfsStat::new_file(size, attr)
-            };
-            entries.push(DirEntry { name, stat });
-        }
-        Ok(entries)
+        let raw = resolver.stat_dir_entries(path)?;
+        Ok(raw
+            .into_iter()
+            .map(|(name, attr, size)| DirEntry {
+                name,
+                stat: VfsStat { size, attr },
+            })
+            .collect())
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
