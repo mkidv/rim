@@ -40,11 +40,6 @@ impl UpcaseHandle {
         self.0.as_bytes()
     }
 
-    #[inline]
-    pub fn as_u16(&self) -> &[u16] {
-        self.0.as_u16()
-    }
-
     /// Build from a known flavor (like your ExFAT `from_flavor`).
     pub fn from_flavor(flavor: &UpcaseFlavor) -> Self {
         match flavor {
@@ -53,10 +48,20 @@ impl UpcaseHandle {
         }
     }
 
-    /// Use your compile-time constant table.
+    /// Use your compile-time constant table (zero-allocation on little-endian targets).
     pub fn from_windows_const() -> Self {
-        let handle = CoreUpcase::from_u16_slice(&UPCASE_TABLE);
-        Self(handle)
+        #[cfg(target_endian = "little")]
+        {
+            use zerocopy::IntoBytes;
+            let handle = CoreUpcase::from_static_bytes(UPCASE_TABLE.as_bytes(), None)
+                .expect("UPCASE_TABLE length is even");
+            Self(handle)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let handle = CoreUpcase::from_u16_slice(&UPCASE_TABLE);
+            Self(handle)
+        }
     }
 
     /// Build from raw $UpCase bytes (must be exactly 128KiB).
