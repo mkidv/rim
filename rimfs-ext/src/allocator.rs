@@ -165,6 +165,46 @@ impl<'p> Ext4BlockAllocator<'p> {
         Ok(list)
     }
 
+    /// Free previously allocated physical block numbers in their group bitmaps.
+    pub fn free_blocks<IO: RimIO + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        blocks: &[u64],
+    ) -> FsAllocatorResult<()> {
+        for &abs_block in blocks {
+            if abs_block < self.params.first_data_block as u64 {
+                continue;
+            }
+            let rel = abs_block - self.params.first_data_block as u64;
+            let group_idx = (rel / self.params.blocks_per_group as u64) as usize;
+            if group_idx >= self.params.group_count as usize {
+                continue;
+            }
+            let bit = rel % self.params.blocks_per_group as u64;
+            let layout = GroupLayout::compute(self.params, group_idx as u32);
+            let bm_meta = ExtBlockBitmap {
+                meta: self.params,
+                bitmap_block: layout.block_bitmap_block,
+            };
+            let mut view = BitmapDriver::new(&bm_meta);
+            if view.get_bit(io, bit)? {
+                view.set_bit(io, bit, false)?;
+                view.flush(io)?;
+                if let Some(count) = self.allocated_per_group.get_mut(group_idx) {
+                    *count = count.saturating_sub(1);
+                }
+                self.allocated_blocks = self.allocated_blocks.saturating_sub(1);
+                if group_idx < self.last_group
+                    || (group_idx == self.last_group && bit < self.last_bit_hint)
+                {
+                    self.last_group = group_idx;
+                    self.last_bit_hint = bit;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Helper for formatting/features to calculate usage
     pub fn allocated_in_group(&self, group: usize) -> u32 {
         let initial_data_blocks = if group == 0 { 2 } else { 0 };
@@ -264,6 +304,49 @@ impl ExtMetadataAllocator {
         }
 
         Err(FsAllocatorError::OutOfBlocks)
+    }
+
+    pub fn free_metadata_id<IO: RimIO + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        meta: &ExtMeta,
+        inode: u32,
+    ) -> FsAllocatorResult<()> {
+        if inode == 0 {
+            return Ok(());
+        }
+        let idx = (inode - 1) as u64;
+        let group_idx = (idx / meta.inodes_per_group as u64) as usize;
+        if group_idx >= meta.group_count as usize {
+            return Ok(());
+        }
+        let bit = idx % meta.inodes_per_group as u64;
+        let layout = GroupLayout::compute(meta, group_idx as u32);
+        let bm_meta = ExtInodeBitmap {
+            meta,
+            bitmap_block: layout.inode_bitmap_block,
+        };
+        let mut view = BitmapDriver::new(&bm_meta);
+        if view.get_bit(io, bit)? {
+            view.set_bit(io, bit, false)?;
+            view.flush(io)?;
+            if let Some(count) = self.allocated_per_group.get_mut(group_idx) {
+                *count = count.saturating_sub(1);
+            }
+            self.allocated_inodes = self.allocated_inodes.saturating_sub(1);
+            let min_hint = if group_idx == 0 {
+                (EXT_FIRST_INODE - 1) as u64
+            } else {
+                0
+            };
+            if group_idx < self.last_group
+                || (group_idx == self.last_group && bit < self.last_inode_hint)
+            {
+                self.last_group = group_idx;
+                self.last_inode_hint = bit.max(min_hint);
+            }
+        }
+        Ok(())
     }
 
     pub fn used_metadata(&self) -> u64 {
