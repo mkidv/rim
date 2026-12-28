@@ -166,6 +166,18 @@ impl From<FsCheckerError> for FsVfsError {
     }
 }
 
+impl From<crate::errors::FsAllocatorError> for FsVfsError {
+    fn from(e: crate::errors::FsAllocatorError) -> Self {
+        use crate::errors::FsAllocatorError;
+        match e {
+            FsAllocatorError::IO(io) => FsVfsError::IO(io),
+            FsAllocatorError::OutOfBlocks => FsVfsError::OutOfSpace,
+            FsAllocatorError::InvalidSize => FsVfsError::InvalidPath("Invalid allocation size"),
+            FsAllocatorError::Other(msg) => FsVfsError::Corrupted(msg),
+        }
+    }
+}
+
 impl From<crate::errors::FsInjectorError> for FsVfsError {
     fn from(e: crate::errors::FsInjectorError) -> Self {
         use crate::errors::{FsAllocatorError, FsInjectorError};

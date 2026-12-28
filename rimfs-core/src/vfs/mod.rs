@@ -20,12 +20,14 @@ use crate::resolver::node::{FsNode, FsNodeCounts};
 use crate::utils::path_utils::{extract_name_from_path, is_wildcard, join_paths, strip_wildcard};
 
 pub mod errors;
+pub mod path;
 pub mod registry;
 #[cfg(feature = "std")]
 pub mod std_vfs;
 pub mod types;
 
 pub use errors::{FsVfsError, FsVfsResult};
+pub use path::{is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name};
 pub use registry::{FsDriver, FsRegistry};
 #[cfg(feature = "std")]
 pub use std_vfs::StdVfs;

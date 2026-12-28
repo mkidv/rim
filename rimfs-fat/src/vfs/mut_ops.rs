@@ -1,398 +1,49 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified FAT Virtual Filesystem (`FatVfs<IO>`) and modular registry driver (`FatFsDriver`).
-
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{
-    boxed::Box,
     collections::BTreeSet,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-
 #[cfg(feature = "std")]
 use std::{
-    boxed::Box,
     collections::BTreeSet,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 
-use rimio::{RimIO, RimIOError, RimRead, RimReadStructExt, RimWriteStructExt, run::RunList};
-
-use crate::allocator::{FatAllocator, FatHandle, FsAllocator};
+use super::{BatchDirContext, FatVfs};
+use crate::allocator::{FatAllocator, FatHandle};
 use crate::attr::FatFileAttributes;
-use crate::checker::FatChecker;
-use crate::constant::{
-    FAT_DOT_NAME, FAT_DOTDOT_NAME, FAT_ENTRY_DELETED, FAT_EOD, FAT_FSINFO_BACKUP_SECTOR,
-    FAT_FSINFO_SECTOR, FAT_OEM_NAME, FAT_SIGNATURE, FAT_TRANSACTION_SECTOR,
-};
-use crate::core::checker::{FsChecker, VerifyReport};
+use crate::constant::*;
+use crate::core::allocator::FsAllocator;
 use crate::core::cursor::ClusterCursor;
-use crate::core::errors::{FsAllocatorError, FsError, FsResolverResult};
+use crate::core::errors::FsAllocatorError;
 use crate::core::fat::FatDriver;
 use crate::core::meta::FsMeta;
-use crate::core::resolver::attr::FileAttributes;
-use crate::core::resolver::walker::{WalkerDataSource, walk_path};
+use crate::core::resolver::FileAttributes;
 use crate::core::utils::checksum_utils::crc32_reader;
 use crate::core::utils::stream_copy::write_stream_to_run_list;
 use crate::core::vfs::{
-    AbortOutcome, DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState,
-    ProbeMatch, VfsCapabilities, VfsMutationGuard, VfsStat,
+    AbortOutcome, FsVfsError, FsVfsMut, FsVfsResult, MutationState, is_ancestor_or_same_dir,
+    normalize_vfs_path, split_parent_and_name,
 };
 use crate::meta::FatMeta;
-use crate::resolver::{find_in_dir, read_dir_entries as raw_read_dir_entries};
-use crate::types::{FatEntries, FatEodEntry, FatFsInfo, FatVbr};
+use crate::resolver::read_dir_entries as raw_read_dir_entries;
+use crate::types::{FatEntries, FatEodEntry, FatFsInfo};
+use rimio::{RimIO, RimRead, RimReadStructExt, RimWriteStructExt, run::RunList};
 
-/// Cached directory context on the active batch stack.
-#[derive(Debug)]
-struct BatchDirContext {
-    path: String,
-    handle: FatHandle,
-    buf: Vec<u8>,
-    /// Lowercased entry names currently in `buf` for O(log N) collision checks without O(N²) LFN decoding.
-    names: BTreeSet<String>,
-}
-
-/// Non-self-referential write state stored inside [`FatVfs`].
-#[derive(Debug, Default)]
-struct FatWriteState {
-    writable: bool,
-    guard: VfsMutationGuard,
-    next_free_hint: Option<u32>,
-    free_count: Option<u64>,
-    /// Active directory context stack during `BatchActive`.
-    batch_stack: Vec<BatchDirContext>,
-    /// Tracks whether any disk write occurred during the active batch.
-    batch_dirty: bool,
-}
-
-impl FatWriteState {
-    fn new(writable: bool) -> Self {
-        Self {
-            writable,
-            guard: VfsMutationGuard::new(),
-            next_free_hint: None,
-            free_count: None,
-            batch_stack: Vec::new(),
-            batch_dirty: false,
-        }
-    }
-}
-
-/// Unified generic FAT VFS structure.
-///
-/// Works on any owned or borrowed `IO` backend (`SliceRimIO<'a>`, `MemRimIO<'a>`,
-/// `BoundedRimIO<'a>`, `&'a mut T`, `Box<dyn RimRead + 'a>`, `Box<dyn RimIO + 'a>`).
-///
-/// - `impl<IO: RimRead> FsVfs for FatVfs<IO>` provides read-only navigation and streaming.
-/// - `impl<IO: RimIO> FsVfsMut for FatVfs<IO>` provides path-oriented mutations and batch imports.
-pub struct FatVfs<IO> {
-    io: IO,
-    meta: FatMeta,
-    write: FatWriteState,
-}
-
-impl<IO> FatVfs<IO> {
-    /// Creates a read-only `FatVfs` from an already-parsed [`FatMeta`] and I/O backend.
-    pub fn new(io: IO, meta: FatMeta) -> Self {
-        Self {
-            io,
-            meta,
-            write: FatWriteState::new(false),
-        }
-    }
-
-    /// Creates a read-write `FatVfs` from an already-parsed [`FatMeta`] and I/O backend.
-    pub fn new_mut(io: IO, meta: FatMeta) -> Self {
-        Self {
-            io,
-            meta,
-            write: FatWriteState::new(true),
-        }
-    }
-
-    /// Returns the parsed FAT volume metadata.
-    #[inline]
-    pub fn meta(&self) -> &FatMeta {
-        &self.meta
-    }
-
-    /// Returns a shared reference to the underlying I/O backend.
-    #[inline]
-    pub fn io(&self) -> &IO {
-        &self.io
-    }
-
-    /// Returns a mutable reference to the underlying I/O backend.
-    #[inline]
-    pub fn io_mut(&mut self) -> &mut IO {
-        &mut self.io
-    }
-
-    /// Consumes the `FatVfs` and returns the underlying I/O backend.
-    #[inline]
-    pub fn into_inner(self) -> IO {
-        self.io
-    }
-}
-
-impl<IO: RimRead> FatVfs<IO> {
-    /// Parses FAT volume metadata from `io` and opens a read-only `FatVfs`.
-    pub fn open(mut io: IO) -> FsVfsResult<Self> {
-        let meta = FatMeta::from_io(&mut io)?;
-        Ok(Self::new(io, meta))
-    }
-
-    /// Parses FAT volume metadata from `io` and opens a read-write `FatVfs`.
-    pub fn open_mut(mut io: IO) -> FsVfsResult<Self>
-    where
-        IO: RimIO,
-    {
-        let meta = FatMeta::from_io(&mut io)?;
-        Ok(Self::new_mut(io, meta))
-    }
-
-    fn ensure_readable(&self) -> FsVfsResult<()> {
-        if self.write.guard.is_poisoned() {
-            return Err(FsVfsError::Poisoned);
-        }
-        if self.write.guard.is_batch_active() {
-            return Err(FsVfsError::InvalidState(
-                "Cannot read volume while a batch is active; commit or abort the batch first",
-            ));
-        }
-        Ok(())
-    }
-
-    fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
-        match walk_path(self, path)? {
-            Some(entry) => Ok((entry.is_dir(), entry.first_cluster(), entry.size())),
-            None => Ok((true, self.meta.root_unit(), 0)),
-        }
-    }
-}
-
-impl<IO: RimRead> WalkerDataSource for FatVfs<IO> {
-    type Entry = FatEntries;
-    type NodeId = u32;
-
-    fn root_node(&self) -> Self::NodeId {
-        self.meta.root_unit()
-    }
-
-    fn find_entry(
-        &mut self,
-        dir_cluster: Self::NodeId,
-        name: &str,
-    ) -> FsResolverResult<Option<Self::Entry>> {
-        find_in_dir(&mut self.io, &self.meta, dir_cluster, name)
-    }
-
-    fn is_dir(&self, entry: &Self::Entry) -> bool {
-        entry.is_dir()
-    }
-
-    fn entry_node(&self, entry: &Self::Entry) -> Self::NodeId {
-        entry.first_cluster()
-    }
-}
-
-impl<IO: RimRead> FsVfs for FatVfs<IO> {
-    fn identifier(&self) -> &'static str {
-        if self.meta.use_integrity {
-            "RimFAT"
-        } else {
-            match self.meta.bits {
-                12 => "FAT12",
-                16 => "FAT16",
-                32 => "FAT32",
-                _ => "FAT",
-            }
-        }
-    }
-
-    fn capabilities(&self) -> VfsCapabilities {
-        if self.write.writable {
-            VfsCapabilities {
-                can_read: true,
-                can_write: true,
-                can_delete: true,
-                can_rename: true,
-                can_replace: true,
-                can_batch: true,
-                case_sensitive: false,
-                supports_symlinks: false,
-            }
-        } else {
-            VfsCapabilities::read_only(false, false)
-        }
-    }
-
-    fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
-        self.ensure_readable()?;
-        match walk_path(self, path)? {
-            Some(entry) => {
-                let attr = entry.attr();
-                if entry.is_dir() {
-                    Ok(VfsStat::new_dir(attr))
-                } else {
-                    Ok(VfsStat::new_file(entry.size() as u64, attr))
-                }
-            }
-            None => Ok(VfsStat::new_dir(FileAttributes::new_dir())),
-        }
-    }
-
-    fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
-        self.ensure_readable()?;
-        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
-        if !is_dir {
-            return Err(FsVfsError::NotADirectory);
-        }
-
-        let entries = raw_read_dir_entries(&mut self.io, &self.meta, cluster)?;
-        let mut names = Vec::with_capacity(entries.len());
-        for entry in entries {
-            names.push(entry.name()?);
-        }
-        Ok(names)
-    }
-
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
-        self.ensure_readable()?;
-        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
-        if !is_dir {
-            return Err(FsVfsError::NotADirectory);
-        }
-
-        // Native single-pass listing: all attributes and sizes are decoded directly
-        // from the FAT directory entries with zero N+1 path re-traversals.
-        let entries = raw_read_dir_entries(&mut self.io, &self.meta, cluster)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let name = entry.name()?;
-            let attr = entry.attr();
-            let stat = if entry.is_dir() {
-                VfsStat::new_dir(attr)
-            } else {
-                VfsStat::new_file(entry.size() as u64, attr)
-            };
-            out.push(DirEntry { name, stat });
-        }
-        Ok(out)
-    }
-
-    fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
-        self.ensure_readable()?;
-        let (is_dir, first_cluster, size) = self.resolve_entry_info(path)?;
-        if is_dir {
-            return Err(FsVfsError::IsADirectory);
-        }
-        if size == 0 {
-            return Ok(Box::new(rimio::SliceRimIO::new(&[])));
-        }
-
-        let cs = self.meta.unit_size();
-        let mut extents = Vec::new();
-        let mut logical_offset = 0u64;
-        let total_size = size as u64;
-
-        let mut cur = ClusterCursor::new_safe(&self.meta, first_cluster);
-        cur.for_each_run(&mut self.io, |_io, start, len| {
-            if logical_offset >= total_size {
-                return Ok(());
-            }
-            let phys_offset = self.meta.unit_offset(start);
-            let run_bytes = (len as u64) * cs;
-            let extent_len = core::cmp::min(run_bytes, total_size - logical_offset);
-            extents.push(rimio::extent::IoExtent {
-                logical_offset,
-                source_offset: Some(phys_offset),
-                len: extent_len,
-            });
-            logical_offset += extent_len;
-            Ok(())
-        })?;
-
-        Ok(Box::new(rimio::extent::ExtentRimRead::new(
-            &mut self.io,
-            extents,
-            total_size,
-        )))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Path and raw directory buffer helpers for FAT mutations
-// ---------------------------------------------------------------------------
-
-fn normalize_vfs_path(path: &str) -> FsVfsResult<String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(FsVfsError::InvalidPath("Empty path"));
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split(['/', '\\']) {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                return Err(FsVfsError::InvalidPath(
-                    "Parent traversal '..' is not permitted",
-                ));
-            }
-            s => parts.push(s),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
-    }
-}
-
-fn split_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
-    let norm = normalize_vfs_path(path)?;
-    if norm == "/" {
-        return Err(FsVfsError::InvalidPath(
-            "Operation cannot target root directory",
-        ));
-    }
-    let idx = norm.rfind('/').unwrap_or(0);
-    let parent = if idx == 0 {
-        "/".to_string()
-    } else {
-        norm[..idx].to_string()
-    };
-    let name = norm[idx + 1..].to_string();
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(FsVfsError::InvalidPath("Invalid entry name"));
-    }
+fn split_fat_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
+    let (parent, name) = split_parent_and_name(path)?;
     if name.encode_utf16().count() > 255 {
         return Err(FsVfsError::InvalidPath(
             "FAT entry name exceeds 255 UTF-16 code units",
         ));
     }
     Ok((parent, name))
-}
-
-fn is_ancestor_or_same_dir(ancestor: &str, descendant: &str) -> bool {
-    if ancestor == "/" {
-        return true;
-    }
-    if ancestor.eq_ignore_ascii_case(descendant) {
-        return true;
-    }
-    descendant.len() > ancestor.len()
-        && descendant.as_bytes()[ancestor.len()] == b'/'
-        && descendant[..ancestor.len()].eq_ignore_ascii_case(ancestor)
 }
 
 fn collect_entry_names_lower(meta: &FatMeta, buf: &[u8]) -> FsVfsResult<BTreeSet<String>> {
@@ -499,15 +150,6 @@ fn mark_span_deleted(buf: &mut [u8], start: usize, end: usize) {
     }
 }
 
-fn map_alloc_err(e: FsAllocatorError) -> FsVfsError {
-    match e {
-        FsAllocatorError::IO(io) => FsVfsError::IO(io),
-        FsAllocatorError::OutOfBlocks => FsVfsError::OutOfSpace,
-        FsAllocatorError::InvalidSize => FsVfsError::InvalidPath("Invalid allocation size"),
-        FsAllocatorError::Other(msg) => FsVfsError::Corrupted(msg),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Mutable FAT VFS implementation (FsVfsMut)
 // ---------------------------------------------------------------------------
@@ -541,7 +183,7 @@ impl<IO: RimIO> FatVfs<IO> {
             if matches!(e, FsAllocatorError::IO(_)) {
                 self.write.guard.poison();
             }
-            map_alloc_err(e)
+            FsVfsError::from(e)
         })?;
         self.write.next_free_hint = Some(allocator.next_free_hint);
         self.write.free_count = Some(allocator.free_count);
@@ -747,7 +389,7 @@ impl<IO: RimIO> FatVfs<IO> {
             if top.path.eq_ignore_ascii_case(parent_path) {
                 return Ok(());
             }
-            if is_ancestor_or_same_dir(&top.path, parent_path) {
+            if is_ancestor_or_same_dir(&top.path, parent_path, false) {
                 break;
             }
             self.flush_top_batch_dir()?;
@@ -825,7 +467,7 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
     fn create_dir(&mut self, path: &str, attr: &FileAttributes) -> FsVfsResult<()> {
         self.ensure_writable()?;
         let norm_path = normalize_vfs_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let (parent_path, name) = split_fat_parent_and_name(&norm_path)?;
 
         if self.write.guard.is_batch_active() {
             self.ensure_batch_parent(&parent_path)?;
@@ -920,7 +562,7 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
         let size_u32 = u32::try_from(size)
             .map_err(|_| FsVfsError::InvalidPath("File exceeds FAT 4 GiB size limit"))?;
         let norm_path = normalize_vfs_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let (parent_path, name) = split_fat_parent_and_name(&norm_path)?;
 
         let cs = self.meta.unit_size() as usize;
         let need_clusters = if size == 0 {
@@ -1091,7 +733,7 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
                 "remove() is not permitted while a batch is active; commit or abort first",
             ));
         }
-        let (parent_path, name) = split_parent_and_name(path)?;
+        let (parent_path, name) = split_fat_parent_and_name(path)?;
         let (parent_is_dir, parent_cluster, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
@@ -1136,8 +778,8 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
 
         let norm_from = normalize_vfs_path(from)?;
         let norm_to = normalize_vfs_path(to)?;
-        let (src_parent_path, src_name) = split_parent_and_name(&norm_from)?;
-        let (dst_parent_path, dst_name) = split_parent_and_name(&norm_to)?;
+        let (src_parent_path, src_name) = split_fat_parent_and_name(&norm_from)?;
+        let (dst_parent_path, dst_name) = split_fat_parent_and_name(&norm_to)?;
 
         if norm_from == norm_to {
             return Ok(());
@@ -1153,7 +795,7 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
             find_entry_span_in_raw(&self.meta, &src_parent_buf, &src_name)?
                 .ok_or(FsVfsError::NotFound)?;
 
-        if src_entry.is_dir() && is_ancestor_or_same_dir(&norm_from, &norm_to) {
+        if src_entry.is_dir() && is_ancestor_or_same_dir(&norm_from, &norm_to, false) {
             return Err(FsVfsError::InvalidPath(
                 "Cannot move directory into its own descendant",
             ));
@@ -1327,89 +969,5 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
         let coherent = !self.write.batch_dirty && !self.write.guard.is_poisoned();
         self.write.batch_dirty = false;
         Ok(self.write.guard.finish_abort(coherent))
-    }
-}
-
-/// Modular [`FsDriver`] implementation for FAT12/16/32 and RimFAT.
-///
-/// Named `FatFsDriver` to avoid colliding with `rimfs_core::fat::FatDriver`
-/// (the low-level FAT table sector cache).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FatFsDriver;
-
-impl FatFsDriver {
-    pub const fn new() -> Self {
-        Self
-    }
-
-    fn has_explicit_fat_signature(vbr: &FatVbr) -> bool {
-        if vbr.bpb.oem_name == *FAT_OEM_NAME {
-            return true;
-        }
-        let fs_type_32 = &vbr.f32().fs_type;
-        let fs_type_16 = &vbr.f16().fs_type;
-        fs_type_32.starts_with(b"FAT") || fs_type_16.starts_with(b"FAT")
-    }
-}
-
-impl FsDriver for FatFsDriver {
-    fn identifier(&self) -> &'static str {
-        "FAT"
-    }
-
-    fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let vbr: FatVbr = match io.read_struct(0) {
-            Ok(v) => v,
-            Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
-            Err(e) => return Err(FsVfsError::IO(e)),
-        };
-
-        if vbr.signature != FAT_SIGNATURE {
-            return Ok(ProbeMatch::NoMatch);
-        }
-
-        // Exclude NTFS and ExFAT VBRs which also carry 0xAA55 and an x86 jump instruction.
-        if &vbr.bpb.oem_name == b"NTFS    " || &vbr.bpb.oem_name == b"EXFAT   " {
-            return Ok(ProbeMatch::NoMatch);
-        }
-
-        match FatMeta::from_io(io) {
-            Ok(_) => Ok(ProbeMatch::Matched),
-            Err(FsError::IO(RimIOError::OutOfBounds)) => Ok(ProbeMatch::NoMatch),
-            Err(FsError::IO(e)) => Err(FsVfsError::IO(e)),
-            Err(FsError::Invalid(msg)) => {
-                if Self::has_explicit_fat_signature(&vbr) {
-                    Ok(ProbeMatch::Corrupted(msg))
-                } else {
-                    Ok(ProbeMatch::NoMatch)
-                }
-            }
-            Err(_) => Ok(ProbeMatch::NoMatch),
-        }
-    }
-
-    fn open_read<'a>(
-        &self,
-        io: Box<dyn RimRead + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        let vfs = FatVfs::open(io)?;
-        Ok(Box::new(vfs))
-    }
-
-    fn open_mut<'a>(
-        &self,
-        io: Box<dyn RimIO + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
-        let vfs = FatVfs::open_mut(io)?;
-        Ok(Box::new(vfs))
-    }
-
-    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        let meta = FatMeta::from_io(io)?;
-        let mut checker = FatChecker::new(io, &meta);
-        let report = checker.check_all()?;
-        Ok(report)
     }
 }

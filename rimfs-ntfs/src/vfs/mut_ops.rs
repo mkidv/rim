@@ -1,47 +1,33 @@
 // SPDX-License-Identifier: MIT
 
-//! NTFS 3.1 Virtual Filesystem (`NtfsVfs<IO>`) and modular registry driver (`NtfsFsDriver`).
-
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{
-    boxed::Box,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-
 #[cfg(feature = "std")]
 use std::{
-    boxed::Box,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 
-use rimio::{
-    RimIO, RimIOError, RimRead,
-    run::{Run, RunList},
-};
-use zerocopy::FromBytes;
-
+use super::NtfsVfs;
 use crate::allocator::NtfsAllocator;
 use crate::attr::{NtfsFileAttributes, NtfsFileAttributesExt};
 use crate::constant::{
     MFT_RECORD_ROOT, MFT_RECORD_USNJRNL, NTFS_INDX_SIGNATURE, SECURITY_ID_EVERYONE,
 };
 use crate::core::allocator::FsAllocator;
-use crate::core::checker::VerifyReport;
-use crate::core::errors::{FsAllocatorError, FsError};
 use crate::core::injector::FsTreeInjector;
-use crate::core::resolver::FsTreeResolver;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
-    AbortOutcome, DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState,
-    ProbeMatch, VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
+    AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, VfsAsResolver,
+    is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name,
 };
 use crate::injector::NtfsInjector;
-use crate::meta::NtfsMeta;
 use crate::mft::{self, MftAllocator, parse_mft_reference, system_file_mft_reference};
 use crate::resolver::NtfsResolver;
 use crate::types::security::SECURITY_DESCRIPTOR_ROOT;
@@ -56,207 +42,20 @@ use crate::utils::{
 };
 use crate::view::attr_view::AttrView;
 use crate::view::mft_view::MftRecordView;
+use rimio::{
+    RimIO, RimRead,
+    run::{Run, RunList},
+};
+use zerocopy::FromBytes;
 
-/// Unified generic NTFS 3.1 VFS structure.
-///
-/// - `impl<IO: RimRead> FsVfs for NtfsVfs<IO>`: read-only navigation, cached MFT/dir listing.
-/// - `impl<IO: RimIO> FsVfsMut for NtfsVfs<IO>`: full interactive CRUD (`create_dir`, `write_file` with replace, `remove`, `rename`), batch mode, and tree/node imports.
-pub struct NtfsVfs<IO> {
-    io: IO,
-    meta: NtfsMeta,
-    writable: bool,
-    guard: VfsMutationGuard,
-    batch_dirty: bool,
-}
-
-impl<IO> NtfsVfs<IO> {
-    pub fn new(io: IO, meta: NtfsMeta) -> Self {
-        Self {
-            io,
-            meta,
-            writable: false,
-            guard: VfsMutationGuard::new(),
-            batch_dirty: false,
-        }
-    }
-
-    pub fn new_mut(io: IO, meta: NtfsMeta) -> Self {
-        Self {
-            io,
-            meta,
-            writable: true,
-            guard: VfsMutationGuard::new(),
-            batch_dirty: false,
-        }
-    }
-
-    #[inline]
-    pub fn meta(&self) -> &NtfsMeta {
-        &self.meta
-    }
-
-    #[inline]
-    pub fn into_inner(self) -> IO {
-        self.io
-    }
-}
-
-impl<IO: RimRead> NtfsVfs<IO> {
-    pub fn open(mut io: IO) -> FsVfsResult<Self> {
-        let meta = NtfsMeta::from_io(&mut io)?;
-        Ok(Self::new(io, meta))
-    }
-
-    pub fn open_mut(mut io: IO) -> FsVfsResult<Self>
-    where
-        IO: RimIO,
-    {
-        let meta = NtfsMeta::from_io(&mut io)?;
-        Ok(Self::new_mut(io, meta))
-    }
-}
-
-impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
-    fn identifier(&self) -> &'static str {
-        "NTFS"
-    }
-
-    fn capabilities(&self) -> VfsCapabilities {
-        if self.writable {
-            VfsCapabilities {
-                can_read: true,
-                can_write: true,
-                can_delete: true,
-                can_rename: true,
-                can_replace: true,
-                can_batch: true,
-                case_sensitive: false,
-                supports_symlinks: false,
-            }
-        } else {
-            VfsCapabilities::read_only(false, false)
-        }
-    }
-
-    fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
-        self.guard.ensure_not_poisoned()?;
-        let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-        let attr = resolver.read_attributes(path)?;
-        if attr.is_dir() {
-            Ok(VfsStat::new_dir(attr))
-        } else {
-            let mut f = resolver.open_file(path)?;
-            let size = f.total_size().map_err(FsVfsError::IO)?;
-            Ok(VfsStat::new_file(size, attr))
-        }
-    }
-
-    fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
-        self.guard.ensure_not_poisoned()?;
-        let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
-    }
-
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
-        self.guard.ensure_not_poisoned()?;
-        let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-        let raw = resolver.stat_dir_entries(path)?;
-        Ok(raw
-            .into_iter()
-            .map(|(name, attr, size)| DirEntry {
-                name,
-                stat: VfsStat { size, attr },
-            })
-            .collect())
-    }
-
-    fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
-        self.guard.ensure_not_poisoned()?;
-        let bytes = {
-            let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
-                return Err(FsVfsError::IsADirectory);
-            }
-            resolver.read_file(path)?
-        };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
-    }
-}
-
-fn normalize_path(path: &str) -> FsVfsResult<String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(FsVfsError::InvalidPath("Empty path"));
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split(['/', '\\']) {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                return Err(FsVfsError::InvalidPath(
-                    "Parent traversal '..' is not permitted",
-                ));
-            }
-            s => parts.push(s),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
-    }
-}
-
-fn split_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
-    let norm = normalize_path(path)?;
-    if norm == "/" {
-        return Err(FsVfsError::InvalidPath(
-            "Operation cannot target root directory",
-        ));
-    }
-    let idx = norm.rfind('/').unwrap_or(0);
-    let parent = if idx == 0 {
-        "/".to_string()
-    } else {
-        norm[..idx].to_string()
-    };
-    let name = norm[idx + 1..].to_string();
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(FsVfsError::InvalidPath("Invalid entry name"));
-    }
+fn split_ntfs_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
+    let (parent, name) = split_parent_and_name(path)?;
     if name.encode_utf16().count() > 255 {
         return Err(FsVfsError::InvalidPath(
             "NTFS entry name exceeds 255 UTF-16 code units",
         ));
     }
     Ok((parent, name))
-}
-
-fn is_ancestor_or_same_dir(ancestor: &str, descendant: &str) -> bool {
-    if ancestor == "/" {
-        return true;
-    }
-    if ancestor.eq_ignore_ascii_case(descendant) {
-        return true;
-    }
-    descendant.len() > ancestor.len()
-        && descendant.as_bytes()[ancestor.len()] == b'/'
-        && descendant[..ancestor.len()].eq_ignore_ascii_case(ancestor)
-}
-
-fn map_alloc_err(e: FsAllocatorError) -> FsVfsError {
-    match e {
-        FsAllocatorError::IO(io) => FsVfsError::IO(io),
-        FsAllocatorError::OutOfBlocks => FsVfsError::OutOfSpace,
-        FsAllocatorError::InvalidSize => FsVfsError::InvalidPath("Invalid allocation size"),
-        FsAllocatorError::Other(msg) => FsVfsError::Corrupted(msg),
-    }
 }
 
 fn entry_name_string(entry: &NtfsIndexEntry) -> String {
@@ -627,7 +426,7 @@ impl<IO: RimIO> NtfsVfs<IO> {
                     for r in old.iter() {
                         allocator
                             .free_range(&mut self.io, r.start, r.length)
-                            .map_err(map_alloc_err)?;
+                            .map_err(FsVfsError::from)?;
                     }
                 }
                 record.add_attribute(NtfsAttribute::index_root_i30(
@@ -647,12 +446,12 @@ impl<IO: RimIO> NtfsVfs<IO> {
                         for r in old.iter() {
                             allocator
                                 .free_range(&mut self.io, r.start, r.length)
-                                .map_err(map_alloc_err)?;
+                                .map_err(FsVfsError::from)?;
                         }
                     }
                     allocator
                         .allocate_contiguous(&mut self.io, layout.total_clusters)
-                        .map_err(map_alloc_err)?
+                        .map_err(FsVfsError::from)?
                         .runs
                 };
                 layout.write_allocation_blocks(&mut self.io, &self.meta, &runs)?;
@@ -697,7 +496,7 @@ impl<IO: RimIO> NtfsVfs<IO> {
                         if let Some(lcn) = run.lcn {
                             allocator
                                 .free_range(&mut self.io, lcn, run.len)
-                                .map_err(map_alloc_err)?;
+                                .map_err(FsVfsError::from)?;
                         }
                     }
                 }
@@ -708,7 +507,7 @@ impl<IO: RimIO> NtfsVfs<IO> {
             .write_at(self.meta.mft_record_offset(target_mft), &zeroed)?;
         mft_allocator
             .free_record(&mut self.io, target_mft)
-            .map_err(map_alloc_err)?;
+            .map_err(FsVfsError::from)?;
         Ok(())
     }
 
@@ -717,8 +516,10 @@ impl<IO: RimIO> NtfsVfs<IO> {
         allocator: &mut NtfsAllocator<'_>,
         mft_allocator: &mut MftAllocator<'_>,
     ) -> FsVfsResult<()> {
-        mft_allocator.flush(&mut self.io).map_err(map_alloc_err)?;
-        allocator.flush(&mut self.io).map_err(map_alloc_err)?;
+        mft_allocator
+            .flush(&mut self.io)
+            .map_err(FsVfsError::from)?;
+        allocator.flush(&mut self.io).map_err(FsVfsError::from)?;
         if !self.guard.is_batch_active() {
             self.io.flush()?;
         }
@@ -734,8 +535,8 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
     fn create_dir(&mut self, path: &str, attr: &FileAttributes) -> FsVfsResult<()> {
         self.ensure_writable()?;
         self.ensure_contiguous_mft()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_ntfs_parent_and_name(&norm_path)?;
         let parent_mft = self.resolve_dir_mft(&parent_path)?;
 
         let (parent_meta, mut parent_entries) = self.read_dir_record_state(parent_mft)?;
@@ -748,13 +549,13 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
 
         let meta_copy = self.meta.clone();
         let mut mft_allocator =
-            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
         let mut allocator =
-            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
 
         let child_mft = mft_allocator
             .allocate_unit(&mut self.io)
-            .map_err(map_alloc_err)?
+            .map_err(FsVfsError::from)?
             .0;
         self.batch_dirty = true;
 
@@ -804,8 +605,8 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
     ) -> FsVfsResult<()> {
         self.ensure_writable()?;
         self.ensure_contiguous_mft()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_ntfs_parent_and_name(&norm_path)?;
         let parent_mft = self.resolve_dir_mft(&parent_path)?;
 
         let (parent_meta, mut parent_entries) = self.read_dir_record_state(parent_mft)?;
@@ -831,9 +632,9 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
 
         let meta_copy = self.meta.clone();
         let mut mft_allocator =
-            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
         let mut allocator =
-            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
 
         // Prepare data BEFORE modifying parent index so source errors / OutOfSpace leave old file intact
         let resident_max = (self.meta.mft_record_size as usize).saturating_sub(400);
@@ -848,7 +649,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
             let alloc_sz = clusters * self.meta.bytes_per_cluster as u64;
             let handle = allocator
                 .allocate(&mut self.io, clusters)
-                .map_err(map_alloc_err)?;
+                .map_err(FsVfsError::from)?;
             if let Err(e) = crate::core::utils::stream_copy::write_stream_to_run_list(
                 &mut self.io,
                 &self.meta,
@@ -879,7 +680,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
                         let _ = allocator.free_range(&mut self.io, r.start, r.length);
                     }
                 }
-                return Err(map_alloc_err(e));
+                return Err(FsVfsError::from(e));
             }
         };
 
@@ -944,8 +745,8 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
             ));
         }
         self.ensure_contiguous_mft()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_ntfs_parent_and_name(&norm_path)?;
         let parent_mft = self.resolve_dir_mft(&parent_path)?;
 
         let (parent_meta, mut parent_entries) = self.read_dir_record_state(parent_mft)?;
@@ -972,9 +773,9 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
 
         let meta_copy = self.meta.clone();
         let mut mft_allocator =
-            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
         let mut allocator =
-            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
 
         let res = (|| -> FsVfsResult<()> {
             parent_entries.retain(|e| entry_mft_num(e) != target_mft);
@@ -998,10 +799,10 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
             ));
         }
         self.ensure_contiguous_mft()?;
-        let from_norm = normalize_path(from)?;
-        let to_norm = normalize_path(to)?;
-        let (from_parent, from_name) = split_parent_and_name(&from_norm)?;
-        let (to_parent, to_name) = split_parent_and_name(&to_norm)?;
+        let from_norm = normalize_vfs_path(from)?;
+        let to_norm = normalize_vfs_path(to)?;
+        let (from_parent, from_name) = split_ntfs_parent_and_name(&from_norm)?;
+        let (to_parent, to_name) = split_ntfs_parent_and_name(&to_norm)?;
 
         let src_parent_mft = self.resolve_dir_mft(&from_parent)?;
         let (src_parent_meta, mut src_entries) = self.read_dir_record_state(src_parent_mft)?;
@@ -1023,7 +824,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
         let is_dir = moved_view.is_dir();
 
         if is_dir
-            && is_ancestor_or_same_dir(&from_norm, &to_norm)
+            && is_ancestor_or_same_dir(&from_norm, &to_norm, false)
             && !from_norm.eq_ignore_ascii_case(&to_norm)
         {
             return Err(FsVfsError::InvalidPath(
@@ -1064,9 +865,9 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
 
         let meta_copy = self.meta.clone();
         let mut mft_allocator =
-            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            MftAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
         let mut allocator =
-            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(map_alloc_err)?;
+            NtfsAllocator::from_io(&mut self.io, &meta_copy).map_err(FsVfsError::from)?;
 
         let res = (|| -> FsVfsResult<()> {
             // 1. Update moved MFT record's $FILE_NAME (new name & new parent_ref)
@@ -1318,207 +1119,5 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
                 Err(FsVfsError::from(e))
             }
         }
-    }
-}
-
-/// Modular [`FsDriver`] implementation for NTFS 3.1.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NtfsFsDriver;
-
-impl NtfsFsDriver {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl FsDriver for NtfsFsDriver {
-    fn identifier(&self) -> &'static str {
-        "NTFS"
-    }
-
-    fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let mut header = [0u8; 16];
-        match io.read_at(0, &mut header) {
-            Ok(()) => {}
-            Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
-            Err(e) => return Err(FsVfsError::IO(e)),
-        }
-        if &header[3..11] != b"NTFS    " {
-            return Ok(ProbeMatch::NoMatch);
-        }
-        match NtfsMeta::from_io(io) {
-            Ok(_) => Ok(ProbeMatch::Matched),
-            Err(FsError::IO(RimIOError::OutOfBounds)) => {
-                Ok(ProbeMatch::Corrupted("Truncated NTFS VBR"))
-            }
-            Err(FsError::IO(e)) => Err(FsVfsError::IO(e)),
-            Err(FsError::Invalid(msg)) => Ok(ProbeMatch::Corrupted(msg)),
-            Err(_) => Ok(ProbeMatch::Corrupted("Invalid NTFS volume")),
-        }
-    }
-
-    fn open_read<'a>(
-        &self,
-        io: Box<dyn RimRead + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        Ok(Box::new(NtfsVfs::open(io)?))
-    }
-
-    fn open_mut<'a>(
-        &self,
-        io: Box<dyn RimIO + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
-        Ok(Box::new(NtfsVfs::open_mut(io)?))
-    }
-
-    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        use crate::core::checker::FsChecker;
-        let meta = NtfsMeta::from_io(io)?;
-        let mut checker = crate::checker::NtfsChecker::new(io, &meta);
-        Ok(checker.check_all()?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::NtfsFormatter;
-    use rimio::{MemRimIO, SliceRimIO};
-
-    #[test]
-    fn ntfs_vfs_mut_full_crud_and_checker_verified() {
-        let meta = NtfsMeta::new(16 * 1024 * 1024, Some("NTFSVFS")).unwrap();
-        let mut buf = vec![0u8; meta.volume_size_bytes as usize];
-        {
-            let mut io = MemRimIO::new(&mut buf);
-            NtfsFormatter::new(&mut io, &meta).format(false).unwrap();
-        }
-
-        {
-            let mut vfs = NtfsVfs::open_mut(MemRimIO::new(&mut buf)).unwrap();
-            let caps = vfs.capabilities();
-            assert!(caps.can_write && caps.can_delete && caps.can_rename && caps.can_replace);
-
-            // Create dirs & both resident and non-resident files
-            vfs.create_dir("/docs", &FileAttributes::new_dir()).unwrap();
-            vfs.create_dir("/extra", &FileAttributes::new_dir())
-                .unwrap();
-
-            let mut small = SliceRimIO::new(b"hello ntfs resident");
-            vfs.write_file(
-                "/readme.txt",
-                &mut small,
-                19,
-                &FileAttributes::new_file(),
-                false,
-            )
-            .unwrap();
-            let large_payload = vec![0xABu8; 8192];
-            let mut large = SliceRimIO::new(&large_payload);
-            vfs.write_file(
-                "/docs/large.bin",
-                &mut large,
-                large_payload.len() as u64,
-                &FileAttributes::new_file(),
-                false,
-            )
-            .unwrap();
-            let mut note = SliceRimIO::new(b"ntfs note");
-            vfs.write_file(
-                "/extra/note.txt",
-                &mut note,
-                9,
-                &FileAttributes::new_file(),
-                false,
-            )
-            .unwrap();
-
-            // Duplicate without overwrite must fail
-            let mut dup = SliceRimIO::new(b"dup");
-            assert!(matches!(
-                vfs.write_file(
-                    "/readme.txt",
-                    &mut dup,
-                    3,
-                    &FileAttributes::new_file(),
-                    false
-                ),
-                Err(FsVfsError::AlreadyExists)
-            ));
-
-            // Safe replace (resident -> non-resident)
-            let updated_payload = vec![0xCDu8; 6000];
-            let mut updated = SliceRimIO::new(&updated_payload);
-            vfs.write_file(
-                "/readme.txt",
-                &mut updated,
-                updated_payload.len() as u64,
-                &FileAttributes::new_file(),
-                true,
-            )
-            .unwrap();
-            assert_eq!(vfs.read_file("/readme.txt").unwrap(), updated_payload);
-
-            // Case-only rename in same directory
-            vfs.rename("/readme.txt", "/README.TXT").unwrap();
-            assert_eq!(vfs.read_file("/README.TXT").unwrap(), updated_payload);
-
-            // Cross-dir file rename
-            vfs.rename("/extra/note.txt", "/docs/moved.txt").unwrap();
-            assert_eq!(vfs.read_file("/docs/moved.txt").unwrap(), b"ntfs note");
-            assert!(matches!(
-                vfs.stat("/extra/note.txt"),
-                Err(FsVfsError::NotFound)
-            ));
-
-            // Cross-dir directory rename
-            vfs.create_dir("/extra/sub", &FileAttributes::new_dir())
-                .unwrap();
-            vfs.rename("/extra/sub", "/docs/sub_moved").unwrap();
-            assert!(vfs.stat("/docs/sub_moved").unwrap().is_dir());
-
-            // Non-empty directory remove must fail
-            assert!(matches!(
-                vfs.remove("/docs"),
-                Err(FsVfsError::DirectoryNotEmpty)
-            ));
-
-            // Remove empty dir & files
-            vfs.remove("/extra").unwrap();
-            assert!(matches!(vfs.stat("/extra"), Err(FsVfsError::NotFound)));
-            vfs.remove("/docs/moved.txt").unwrap();
-            vfs.remove("/docs/sub_moved").unwrap();
-            assert!(matches!(
-                vfs.stat("/docs/moved.txt"),
-                Err(FsVfsError::NotFound)
-            ));
-
-            // Protect system files
-            assert!(matches!(
-                vfs.remove("/$MFT"),
-                Err(FsVfsError::InvalidPath(_))
-            ));
-
-            // Batch mode
-            vfs.begin_batch().unwrap();
-            let mut batched = SliceRimIO::new(b"batched ntfs");
-            vfs.write_file(
-                "/docs/batch.txt",
-                &mut batched,
-                12,
-                &FileAttributes::new_file(),
-                false,
-            )
-            .unwrap();
-            vfs.commit_batch().unwrap();
-            assert_eq!(vfs.read_file("/docs/batch.txt").unwrap(), b"batched ntfs");
-        }
-
-        // Strictly read-only NtfsChecker verification
-        let driver = NtfsFsDriver::new();
-        let rep = driver.check(&mut SliceRimIO::new(&buf), None).unwrap();
-        assert!(!rep.has_error(), "NTFS check failed: {rep:?}");
     }
 }

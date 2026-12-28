@@ -1,343 +1,51 @@
 // SPDX-License-Identifier: MIT
 
-//! exFAT Virtual Filesystem (`ExFatVfs<IO>`) and modular registry driver (`ExFatFsDriver`).
-
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{
-    boxed::Box,
     collections::BTreeSet,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
-
 #[cfg(feature = "std")]
 use std::{
-    boxed::Box,
     collections::BTreeSet,
     string::{String, ToString},
     vec,
     vec::Vec,
 };
 
-use rimio::{
-    RimIO, RimIOError, RimRead,
-    run::{Run, RunList},
-};
-
+use super::{BatchDirContext, ExFatVfs, PendingDir};
 use crate::allocator::{ExFatAllocator, ExFatHandle, FsAllocator};
 use crate::constant::{EXFAT_ENTRY_NAME, EXFAT_ENTRY_PRIMARY, EXFAT_ENTRY_STREAM, EXFAT_EOD};
 use crate::core::bitmap::BitmapDriver;
-use crate::core::checker::VerifyReport;
 use crate::core::cursor::ClusterCursor;
-use crate::core::errors::{FsAllocatorError, FsError};
+use crate::core::errors::FsAllocatorError;
 use crate::core::fat::{FatDriver, FatFsMeta};
 use crate::core::meta::FsMeta;
 use crate::core::resolver::{FileAttributes, FsTreeResolver};
 use crate::core::utils::stream_copy::write_stream_to_run_list;
 use crate::core::vfs::{
-    AbortOutcome, DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState,
-    ProbeMatch, VfsCapabilities, VfsMutationGuard, VfsStat,
+    AbortOutcome, FsVfsError, FsVfsMut, FsVfsResult, MutationState, is_ancestor_or_same_dir,
+    normalize_vfs_path, split_parent_and_name,
 };
 use crate::meta::ExFatMeta;
 use crate::resolver::ExFatResolver;
 use crate::types::{ExFatEntries, ExFatEodEntry};
 use crate::upcase::UpcaseHandle;
+use rimio::{
+    RimIO, RimRead,
+    run::{Run, RunList},
+};
 
-#[derive(Debug)]
-struct PendingDir {
-    name: String,
-    attr: FileAttributes,
-    first_cluster: u32,
-}
-
-#[derive(Debug)]
-struct BatchDirContext {
-    path: String,
-    handle: ExFatHandle,
-    buf: Vec<u8>,
-    names: BTreeSet<String>,
-    pending: Option<PendingDir>,
-}
-
-#[derive(Default)]
-struct ExFatWriteState {
-    writable: bool,
-    guard: VfsMutationGuard,
-    upcase: Option<UpcaseHandle>,
-    bitmap_chain: Option<RunList>,
-    next_free_hint: Option<u32>,
-    used_clusters: Option<u64>,
-    batch_stack: Vec<BatchDirContext>,
-    batch_dirty: bool,
-}
-
-impl ExFatWriteState {
-    fn new(writable: bool) -> Self {
-        Self {
-            writable,
-            guard: VfsMutationGuard::new(),
-            upcase: None,
-            bitmap_chain: None,
-            next_free_hint: None,
-            used_clusters: None,
-            batch_stack: Vec::new(),
-            batch_dirty: false,
-        }
-    }
-}
-
-/// Unified generic exFAT VFS structure.
-///
-/// - `impl<IO: RimRead> FsVfs for ExFatVfs<IO>`: read-only navigation, native 1-pass `read_dir_entries`, streaming reads.
-/// - `impl<IO: RimIO> FsVfsMut for ExFatVfs<IO>`: path-oriented `create_dir`/`write_file` and sequential batch imports.
-pub struct ExFatVfs<IO> {
-    io: IO,
-    meta: ExFatMeta,
-    write: ExFatWriteState,
-}
-
-impl<IO> ExFatVfs<IO> {
-    pub fn new(io: IO, meta: ExFatMeta) -> Self {
-        Self {
-            io,
-            meta,
-            write: ExFatWriteState::new(false),
-        }
-    }
-
-    pub fn new_mut(io: IO, meta: ExFatMeta) -> Self {
-        Self {
-            io,
-            meta,
-            write: ExFatWriteState::new(true),
-        }
-    }
-
-    #[inline]
-    pub fn meta(&self) -> &ExFatMeta {
-        &self.meta
-    }
-
-    #[inline]
-    pub fn into_inner(self) -> IO {
-        self.io
-    }
-}
-
-impl<IO: RimRead> ExFatVfs<IO> {
-    pub fn open(mut io: IO) -> FsVfsResult<Self> {
-        let meta = ExFatMeta::from_io(&mut io)?;
-        Ok(Self::new(io, meta))
-    }
-
-    pub fn open_mut(mut io: IO) -> FsVfsResult<Self>
-    where
-        IO: RimIO,
-    {
-        let meta = ExFatMeta::from_io(&mut io)?;
-        Ok(Self::new_mut(io, meta))
-    }
-
-    fn ensure_readable(&self) -> FsVfsResult<()> {
-        if self.write.guard.is_poisoned() {
-            return Err(FsVfsError::Poisoned);
-        }
-        if self.write.guard.is_batch_active() {
-            return Err(FsVfsError::InvalidState(
-                "Cannot read volume while a batch is active; commit or abort first",
-            ));
-        }
-        Ok(())
-    }
-}
-
-impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
-    fn identifier(&self) -> &'static str {
-        "ExFAT"
-    }
-
-    fn capabilities(&self) -> VfsCapabilities {
-        if self.write.writable {
-            VfsCapabilities {
-                can_read: true,
-                can_write: true,
-                can_delete: true,
-                can_rename: true,
-                can_replace: true,
-                can_batch: true,
-                case_sensitive: false,
-                supports_symlinks: false,
-            }
-        } else {
-            VfsCapabilities::read_only(false, false)
-        }
-    }
-
-    fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
-        self.ensure_readable()?;
-        let trimmed = path.trim().trim_matches(['/', '\\']);
-        if trimmed.is_empty() || trimmed == "." {
-            return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
-        }
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let entry = resolver.resolve_entry(path)?;
-        let attr = entry.attr();
-        if entry.is_dir() {
-            Ok(VfsStat::new_dir(attr))
-        } else {
-            Ok(VfsStat::new_file(entry.size() as u64, attr))
-        }
-    }
-
-    fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
-        self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
-    }
-
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
-        self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let entries = resolver.read_dir_entries_raw(path)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let name = entry.name()?;
-            let attr = entry.attr();
-            let stat = if entry.is_dir() {
-                VfsStat::new_dir(attr)
-            } else {
-                VfsStat::new_file(entry.size() as u64, attr)
-            };
-            out.push(DirEntry { name, stat });
-        }
-        Ok(out)
-    }
-
-    fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
-        self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let (is_dir, first_cluster, size) = resolver.resolve_entry_info(path)?;
-        if is_dir {
-            return Err(FsVfsError::IsADirectory);
-        }
-        if size == 0 {
-            return Ok(Box::new(rimio::SliceRimIO::new(&[])));
-        }
-        let mut extents = Vec::new();
-        let cs = self.meta.bytes_per_cluster as u64;
-        let total_size = size as u64;
-        let entry = resolver.resolve_entry(path)?;
-        drop(resolver);
-
-        if entry.stream.is_contiguous() {
-            let phys = self.meta.unit_offset(first_cluster);
-            extents.push(rimio::extent::IoExtent {
-                logical_offset: 0,
-                source_offset: Some(phys),
-                len: total_size,
-            });
-        } else {
-            let mut logical_offset = 0u64;
-            let mut cur = ClusterCursor::new_safe(&self.meta, first_cluster);
-            cur.for_each_run(&mut self.io, |_io, start, len| {
-                if logical_offset >= total_size {
-                    return Ok(());
-                }
-                let phys = self.meta.unit_offset(start);
-                let run_bytes = (len as u64) * cs;
-                let extent_len = core::cmp::min(run_bytes, total_size - logical_offset);
-                extents.push(rimio::extent::IoExtent {
-                    logical_offset,
-                    source_offset: Some(phys),
-                    len: extent_len,
-                });
-                logical_offset += extent_len;
-                Ok(())
-            })?;
-        }
-
-        Ok(Box::new(rimio::extent::ExtentRimRead::new(
-            &mut self.io,
-            extents,
-            total_size,
-        )))
-    }
-}
-
-fn normalize_path(path: &str) -> FsVfsResult<String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err(FsVfsError::InvalidPath("Empty path"));
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split(['/', '\\']) {
-        match seg {
-            "" | "." => continue,
-            ".." => {
-                return Err(FsVfsError::InvalidPath(
-                    "Parent traversal '..' is not permitted",
-                ));
-            }
-            s => parts.push(s),
-        }
-    }
-    if parts.is_empty() {
-        Ok("/".to_string())
-    } else {
-        let mut out = String::new();
-        for p in parts {
-            out.push('/');
-            out.push_str(p);
-        }
-        Ok(out)
-    }
-}
-
-fn split_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
-    let norm = normalize_path(path)?;
-    if norm == "/" {
-        return Err(FsVfsError::InvalidPath(
-            "Operation cannot target root directory",
-        ));
-    }
-    let idx = norm.rfind('/').unwrap_or(0);
-    let parent = if idx == 0 {
-        "/".to_string()
-    } else {
-        norm[..idx].to_string()
-    };
-    let name = norm[idx + 1..].to_string();
-    if name.is_empty() || name == "." || name == ".." {
-        return Err(FsVfsError::InvalidPath("Invalid entry name"));
-    }
+fn split_exfat_parent_and_name(path: &str) -> FsVfsResult<(String, String)> {
+    let (parent, name) = split_parent_and_name(path)?;
     if name.encode_utf16().count() > 255 {
         return Err(FsVfsError::InvalidPath(
             "exFAT entry name exceeds 255 UTF-16 code units",
         ));
     }
     Ok((parent, name))
-}
-
-fn is_ancestor_or_same_dir(ancestor: &str, descendant: &str) -> bool {
-    if ancestor == "/" {
-        return true;
-    }
-    if ancestor.eq_ignore_ascii_case(descendant) {
-        return true;
-    }
-    descendant.len() > ancestor.len()
-        && descendant.as_bytes()[ancestor.len()] == b'/'
-        && descendant[..ancestor.len()].eq_ignore_ascii_case(ancestor)
-}
-
-fn map_alloc_err(e: FsAllocatorError) -> FsVfsError {
-    match e {
-        FsAllocatorError::IO(io) => FsVfsError::IO(io),
-        FsAllocatorError::OutOfBlocks => FsVfsError::OutOfSpace,
-        FsAllocatorError::InvalidSize => FsVfsError::InvalidPath("Invalid allocation size"),
-        FsAllocatorError::Other(msg) => FsVfsError::Corrupted(msg),
-    }
 }
 
 impl<IO: RimIO> ExFatVfs<IO> {
@@ -357,7 +65,8 @@ impl<IO: RimIO> ExFatVfs<IO> {
             || self.write.next_free_hint.is_none()
             || self.write.used_clusters.is_none()
         {
-            let alloc = ExFatAllocator::from_io(&mut self.io, &self.meta).map_err(map_alloc_err)?;
+            let alloc =
+                ExFatAllocator::from_io(&mut self.io, &self.meta).map_err(FsVfsError::from)?;
             self.write.bitmap_chain = Some(alloc.bitmap_chain);
             self.write.next_free_hint = Some(alloc.next_free_hint);
             self.write.used_clusters = Some(alloc.used_clusters);
@@ -381,7 +90,7 @@ impl<IO: RimIO> ExFatVfs<IO> {
             if matches!(e, FsAllocatorError::IO(_)) {
                 self.write.guard.poison();
             }
-            map_alloc_err(e)
+            FsVfsError::from(e)
         })
     }
 
@@ -610,7 +319,7 @@ impl<IO: RimIO> ExFatVfs<IO> {
             if top.path.eq_ignore_ascii_case(parent_path) {
                 return Ok(());
             }
-            if is_ancestor_or_same_dir(&top.path, parent_path) {
+            if is_ancestor_or_same_dir(&top.path, parent_path, false) {
                 break;
             }
             self.flush_top_batch_dir()?;
@@ -661,8 +370,8 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
     fn create_dir(&mut self, path: &str, attr: &FileAttributes) -> FsVfsResult<()> {
         self.ensure_writable()?;
         self.ensure_write_resources()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_exfat_parent_and_name(&norm_path)?;
 
         if self.write.guard.is_batch_active() {
             self.ensure_batch_parent(&parent_path)?;
@@ -747,8 +456,8 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
     ) -> FsVfsResult<()> {
         self.ensure_writable()?;
         self.ensure_write_resources()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_exfat_parent_and_name(&norm_path)?;
 
         if self.write.guard.is_batch_active() {
             if overwrite {
@@ -876,8 +585,8 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             ));
         }
         self.ensure_write_resources()?;
-        let norm_path = normalize_path(path)?;
-        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_exfat_parent_and_name(&norm_path)?;
 
         let (parent_is_dir, parent_cluster, _) = {
             let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
@@ -929,10 +638,10 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             ));
         }
         self.ensure_write_resources()?;
-        let from_norm = normalize_path(from)?;
-        let to_norm = normalize_path(to)?;
-        let (from_parent, from_name) = split_parent_and_name(&from_norm)?;
-        let (to_parent, to_name) = split_parent_and_name(&to_norm)?;
+        let from_norm = normalize_vfs_path(from)?;
+        let to_norm = normalize_vfs_path(to)?;
+        let (from_parent, from_name) = split_exfat_parent_and_name(&from_norm)?;
+        let (to_parent, to_name) = split_exfat_parent_and_name(&to_norm)?;
 
         let (src_parent_is_dir, src_parent_cluster, _) = {
             let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
@@ -947,7 +656,10 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             return Err(FsVfsError::NotFound);
         };
 
-        if entry.is_dir() && is_ancestor_or_same_dir(&from_norm, &to_norm) && from_norm != to_norm {
+        if entry.is_dir()
+            && is_ancestor_or_same_dir(&from_norm, &to_norm, false)
+            && from_norm != to_norm
+        {
             return Err(FsVfsError::InvalidPath(
                 "Cannot move a directory into itself or a descendant",
             ));
@@ -1067,171 +779,5 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         let coherent = !self.write.batch_dirty && !self.write.guard.is_poisoned();
         self.write.batch_dirty = false;
         Ok(self.write.guard.finish_abort(coherent))
-    }
-}
-
-/// Modular [`FsDriver`] implementation for exFAT.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ExFatFsDriver;
-
-impl ExFatFsDriver {
-    pub const fn new() -> Self {
-        Self
-    }
-}
-
-impl FsDriver for ExFatFsDriver {
-    fn identifier(&self) -> &'static str {
-        "ExFAT"
-    }
-
-    fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let mut header = [0u8; 16];
-        match io.read_at(0, &mut header) {
-            Ok(()) => {}
-            Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
-            Err(e) => return Err(FsVfsError::IO(e)),
-        }
-        if &header[3..11] != b"EXFAT   " {
-            return Ok(ProbeMatch::NoMatch);
-        }
-        match ExFatMeta::from_io(io) {
-            Ok(_) => Ok(ProbeMatch::Matched),
-            Err(FsError::IO(RimIOError::OutOfBounds)) => {
-                Ok(ProbeMatch::Corrupted("Truncated exFAT VBR"))
-            }
-            Err(FsError::IO(e)) => Err(FsVfsError::IO(e)),
-            Err(FsError::Invalid(msg)) => Ok(ProbeMatch::Corrupted(msg)),
-            Err(_) => Ok(ProbeMatch::Corrupted("Invalid exFAT volume")),
-        }
-    }
-
-    fn open_read<'a>(
-        &self,
-        io: Box<dyn RimRead + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        Ok(Box::new(ExFatVfs::open(io)?))
-    }
-
-    fn open_mut<'a>(
-        &self,
-        io: Box<dyn RimIO + 'a>,
-        _hint: Option<&str>,
-    ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
-        Ok(Box::new(ExFatVfs::open_mut(io)?))
-    }
-
-    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        use crate::core::checker::FsChecker;
-        let meta = ExFatMeta::from_io(io)?;
-        let mut checker = crate::checker::ExFatChecker::new(io, &meta);
-        Ok(checker.check_all()?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ExFatFormatter;
-    use crate::core::formatter::FsFormatter;
-    use crate::core::resolver::FsNode;
-    use rimio::{MemRimIO, SliceRimIO};
-
-    #[test]
-    fn exfat_vfs_mut_batch_interactive_and_single_pass_listing() {
-        let meta = ExFatMeta::new(16 * 1024 * 1024, Some("EXVFS")).unwrap();
-        let mut buf = vec![0u8; meta.volume_size_bytes as usize];
-        {
-            let mut io = MemRimIO::new(&mut buf);
-            ExFatFormatter::new(&mut io, &meta).format(false).unwrap();
-        }
-
-        // Batch import_node
-        let mut tree = FsNode::Container {
-            children: vec![
-                FsNode::new_file("readme.txt", b"hello exfat".to_vec()),
-                FsNode::Dir {
-                    name: "docs".to_string(),
-                    children: vec![FsNode::new_file("spec.md", vec![0x42u8; 4096])],
-                    attr: FileAttributes::new_dir(),
-                },
-            ],
-            attr: FileAttributes::new_dir(),
-        };
-        {
-            let mut vfs = ExFatVfs::open_mut(MemRimIO::new(&mut buf)).unwrap();
-            let counts = vfs.import_node(&mut tree, "/").unwrap();
-            assert_eq!(counts.files, 2);
-            assert_eq!(vfs.mutation_state(), MutationState::Ready);
-
-            // Interactive create_dir & write_file
-            vfs.create_dir("/extra", &FileAttributes::new_dir())
-                .unwrap();
-            let mut data = SliceRimIO::new(b"interactive");
-            vfs.write_file(
-                "/extra/note.txt",
-                &mut data,
-                11,
-                &FileAttributes::new_file(),
-                false,
-            )
-            .unwrap();
-
-            // Native single-pass read_dir_entries
-            let entries = vfs.read_dir_entries("/").unwrap();
-            assert_eq!(entries.len(), 3);
-            let readme = entries.iter().find(|e| e.name == "readme.txt").unwrap();
-            assert_eq!(readme.stat.size, Some(11));
-            assert_eq!(vfs.read_file("/extra/note.txt").unwrap(), b"interactive");
-
-            // Safe overwrite/replace
-            let mut replacement = SliceRimIO::new(b"updated exfat content");
-            vfs.write_file(
-                "/readme.txt",
-                &mut replacement,
-                21,
-                &FileAttributes::new_file(),
-                true,
-            )
-            .unwrap();
-            assert_eq!(
-                vfs.read_file("/readme.txt").unwrap(),
-                b"updated exfat content"
-            );
-
-            // Case-only rename in same directory
-            vfs.rename("/readme.txt", "/README.TXT").unwrap();
-            let root_names = vfs.read_dir("/").unwrap();
-            assert!(root_names.iter().any(|n| n == "README.TXT"));
-
-            // Cross-directory rename (file & directory)
-            vfs.rename("/extra/note.txt", "/docs/moved.txt").unwrap();
-            assert_eq!(vfs.read_file("/docs/moved.txt").unwrap(), b"interactive");
-            assert!(matches!(
-                vfs.stat("/extra/note.txt"),
-                Err(FsVfsError::NotFound)
-            ));
-
-            // Non-empty directory remove must fail with NotEmpty
-            assert!(matches!(
-                vfs.remove("/docs"),
-                Err(FsVfsError::DirectoryNotEmpty)
-            ));
-
-            // Remove empty directory and file
-            vfs.remove("/extra").unwrap();
-            assert!(matches!(vfs.stat("/extra"), Err(FsVfsError::NotFound)));
-            vfs.remove("/docs/moved.txt").unwrap();
-            assert!(matches!(
-                vfs.stat("/docs/moved.txt"),
-                Err(FsVfsError::NotFound)
-            ));
-        }
-
-        // Strictly read-only integrity check after all mutations (bitmap + FAT + dir checksums)
-        let driver = ExFatFsDriver::new();
-        let rep = driver.check(&mut SliceRimIO::new(&buf), None).unwrap();
-        assert!(!rep.has_error(), "exFAT check failed: {rep:?}");
     }
 }
