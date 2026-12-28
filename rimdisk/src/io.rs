@@ -83,36 +83,3 @@ impl RimIO for OwnedMemRimIO {
         self.partition_offset
     }
 }
-
-/// Strictly read-only bounded slice over any [`RimRead`] (owned or borrowed).
-pub(crate) struct BoundedRimRead<R> {
-    inner: R,
-    offset: u64,
-    len: u64,
-}
-
-impl<R: RimRead> BoundedRimRead<R> {
-    pub(crate) fn new(inner: R, offset: u64, len: u64) -> Self {
-        Self { inner, offset, len }
-    }
-}
-
-impl<R: RimRead> RimRead for BoundedRimRead<R> {
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(RimIOError::OutOfBounds)?;
-        if end > self.len {
-            return Err(RimIOError::OutOfBounds);
-        }
-        let abs = self
-            .offset
-            .checked_add(offset)
-            .ok_or(RimIOError::OutOfBounds)?;
-        self.inner.read_at(abs, buf)
-    }
-
-    fn total_size(&mut self) -> RimIOResult<u64> {
-        Ok(self.len)
-    }
-}

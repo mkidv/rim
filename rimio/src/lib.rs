@@ -53,7 +53,7 @@ pub mod prelude {
     pub use super::extent::{ExtentRimRead, IoExtent};
     #[cfg(feature = "alloc")]
     pub use super::mem::VecRimIO;
-    pub use super::mem::{BoundedRimIO, MemRimIO, SliceRimIO};
+    pub use super::mem::{BoundedRimIO, BoundedRimRead, MemRimIO, SliceRimIO};
     pub use super::run::*;
     #[cfg(feature = "alloc")]
     pub use super::sparse::{
@@ -78,7 +78,7 @@ pub mod prelude {
 pub use extent::{ExtentRimRead, IoExtent};
 #[cfg(feature = "alloc")]
 pub use mem::VecRimIO;
-pub use mem::{BoundedRimIO, MemRimIO, SliceRimIO};
+pub use mem::{BoundedRimIO, BoundedRimRead, MemRimIO, SliceRimIO};
 pub use prelude::*;
 #[cfg(feature = "std")]
 pub use std::{FileRimIO, ReadOnlyFileRimIO, StdRimIO};

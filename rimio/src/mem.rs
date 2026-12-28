@@ -191,6 +191,70 @@ impl<T: RimIOSetLen> RimIOSetLen for BoundedRimIO<T> {
     }
 }
 
+/// Strictly read-only bounded window over any [`RimRead`] source (owned or borrowed).
+///
+/// Read operations are offset by `offset` and clamped to `size`, without requiring `RimWrite`
+/// or `RimIO`.
+#[derive(Debug, Clone)]
+pub struct BoundedRimRead<R> {
+    inner: R,
+    offset: u64,
+    size: u64,
+}
+
+impl<R> BoundedRimRead<R> {
+    #[inline]
+    pub const fn new(inner: R, offset: u64, size: u64) -> Self {
+        Self {
+            inner,
+            offset,
+            size,
+        }
+    }
+
+    #[inline]
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    #[inline]
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    #[inline]
+    pub const fn inner(&self) -> &R {
+        &self.inner
+    }
+
+    #[inline]
+    pub fn inner_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: RimRead> RimRead for BoundedRimRead<R> {
+    #[inline]
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+        let end = checked_add_offset(offset, buf.len() as u64)?;
+        if end > self.size {
+            return Err(RimIOError::OutOfBounds);
+        }
+        let abs = checked_add_offset(self.offset, offset)?;
+        self.inner.read_at(abs, buf)
+    }
+
+    #[inline]
+    fn total_size(&mut self) -> RimIOResult<u64> {
+        Ok(self.size)
+    }
+}
+
 /// In-memory implementation of `RimIO`.
 ///
 /// Useful for tests, RAM-backed FS, virtual disks.

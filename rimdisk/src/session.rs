@@ -29,7 +29,8 @@ use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::vfs::{FsRegistry, FsVfs, FsVfsMut, VfsDirEntry, VfsStat};
 use rimimg::{ImageFormat, open_image_io, open_image_read_io};
 use rimio::prelude::{
-    BorrowedOverlayRimIO, BoundedRimIO, DEFAULT_SPARSE_PAGE_SIZE, RimIO, RimRead, SliceRimIO,
+    BorrowedOverlayRimIO, BoundedRimIO, BoundedRimRead, DEFAULT_SPARSE_PAGE_SIZE, RimIO, RimRead,
+    SliceRimIO,
 };
 #[cfg(feature = "std")]
 use rimio::prelude::{FileRimIO, ReadOnlyFileRimIO};
@@ -37,7 +38,7 @@ use rimpart::scan_disk_with_sector;
 use rimpart::scanner::{DiskInfo, PartitionInfo};
 
 use crate::error::{DiskError, DiskResult};
-use crate::io::{BoundedRimRead, OwnedMemRimIO};
+use crate::io::OwnedMemRimIO;
 
 /// Default upper bound for in-memory sandbox dirty pages (64 MiB).
 pub const DEFAULT_SANDBOX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -66,13 +67,13 @@ pub struct PartitionSummary {
     pub fs_identifier: String,
 }
 
-enum SessionBackend {
+enum SessionBackend<'a> {
     Memory(OwnedMemRimIO),
-    ReadOnly(Box<dyn RimRead>),
-    ReadWrite(Box<dyn RimIO>),
+    ReadOnly(Box<dyn RimRead + 'a>),
+    ReadWrite(Box<dyn RimIO + 'a>),
 }
 
-impl SessionBackend {
+impl<'a> SessionBackend<'a> {
     fn as_read_mut(&mut self) -> &mut dyn RimRead {
         match self {
             Self::Memory(m) => m,
@@ -139,8 +140,8 @@ impl Drop for MountedVfsMut<'_> {
 /// Portable disk image session encapsulating container format, partition table,
 /// access mode, bounded persistent sandbox overlay (backed by `rimio::BorrowedOverlayRimIO`),
 /// poison tracking, and modular [`FsRegistry`].
-pub struct DiskSession {
-    backend: SessionBackend,
+pub struct DiskSession<'a> {
+    backend: SessionBackend<'a>,
     #[cfg(feature = "std")]
     path: Option<PathBuf>,
     label: String,
@@ -156,7 +157,7 @@ pub struct DiskSession {
     poisoned: bool,
 }
 
-impl DiskSession {
+impl<'a> DiskSession<'a> {
     /// Creates a session directly from an owned in-memory `Vec<u8>` buffer (`ReadOnly`, `ReadWrite`, or `Sandbox`).
     ///
     /// Use [`DiskSession::into_vec`] or [`DiskSession::export_logical_bytes`] to retrieve the modified image.
@@ -182,9 +183,10 @@ impl DiskSession {
         )
     }
 
-    /// Creates a session from any read-only [`RimRead`] backend (`ReadOnly` or `Sandbox` mode).
+    /// Creates a session from any read-only [`RimRead`] backend (`ReadOnly` or `Sandbox` mode),
+    /// including borrowed streams returned by [`FsVfs::open_file`] for recursive image nesting.
     pub fn from_read(
-        io: Box<dyn RimRead>,
+        io: Box<dyn RimRead + 'a>,
         mode: SessionMode,
         hint: Option<String>,
     ) -> DiskResult<Self> {
@@ -193,7 +195,7 @@ impl DiskSession {
 
     /// Creates a session from any read-only [`RimRead`] backend with a custom [`FsRegistry`].
     pub fn from_read_with_registry(
-        io: Box<dyn RimRead>,
+        io: Box<dyn RimRead + 'a>,
         mode: SessionMode,
         hint: Option<String>,
         registry: FsRegistry,
@@ -214,7 +216,7 @@ impl DiskSession {
 
     /// Creates a session from any read-write [`RimIO`] backend (`ReadOnly`, `ReadWrite`, or `Sandbox`).
     pub fn from_io(
-        io: Box<dyn RimIO>,
+        io: Box<dyn RimIO + 'a>,
         mode: SessionMode,
         hint: Option<String>,
     ) -> DiskResult<Self> {
@@ -223,7 +225,7 @@ impl DiskSession {
 
     /// Creates a session from any read-write [`RimIO`] backend with a custom [`FsRegistry`].
     pub fn from_io_with_registry(
-        io: Box<dyn RimIO>,
+        io: Box<dyn RimIO + 'a>,
         mode: SessionMode,
         hint: Option<String>,
         registry: FsRegistry,
@@ -277,7 +279,7 @@ impl DiskSession {
     }
 
     fn init(
-        mut backend: SessionBackend,
+        mut backend: SessionBackend<'a>,
         #[cfg(feature = "std")] path: Option<PathBuf>,
         label: String,
         mode: SessionMode,

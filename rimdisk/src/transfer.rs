@@ -15,10 +15,10 @@ use crate::session::DiskSession;
 /// Copies a file or directory tree between two [`DiskSession`] instances.
 #[allow(clippy::too_many_arguments)]
 pub fn copy_between_sessions(
-    src_session: &mut DiskSession,
+    src_session: &mut DiskSession<'_>,
     src_partition: Option<usize>,
     src_path: &str,
-    dst_session: &mut DiskSession,
+    dst_session: &mut DiskSession<'_>,
     dst_partition: Option<usize>,
     dst_path: &str,
     options: &CopyOptions,
@@ -39,7 +39,7 @@ pub fn copy_between_sessions(
 pub fn copy_from_host(
     host_root: impl AsRef<Path>,
     src_path: &str,
-    dst_session: &mut DiskSession,
+    dst_session: &mut DiskSession<'_>,
     dst_partition: Option<usize>,
     dst_path: &str,
     options: &CopyOptions,
@@ -63,7 +63,7 @@ pub fn copy_from_host(
 #[cfg(feature = "std")]
 #[allow(clippy::too_many_arguments)]
 pub fn copy_to_host(
-    src_session: &mut DiskSession,
+    src_session: &mut DiskSession<'_>,
     src_partition: Option<usize>,
     src_path: &str,
     host_root: impl AsRef<Path>,

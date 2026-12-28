@@ -274,6 +274,45 @@ fn test_nested_lazy_iso_in_iso() {
 }
 
 #[test]
+fn test_iso_vfs_open_is_lazy_and_only_reads_pvd() {
+    let meta = IsoMeta::default();
+    let mut disk_buf = alloc::vec![0u8; 100 * ISO_SECTOR_SIZE];
+    let mut io = MemRimIO::new(&mut disk_buf);
+    let mut tree = FsNode::new_container(alloc::vec![
+        file("hello.txt", b"Hello lazy open!"),
+        FsNode::Dir {
+            name: "subdir".into(),
+            attr: FileAttributes::new_dir(),
+            children: alloc::vec![file("nested.txt", b"Nested content")],
+        },
+    ]);
+    IsoInjector::new(&mut io, &meta)
+        .unwrap()
+        .inject_tree(&mut tree)
+        .unwrap();
+
+    let total_bytes = Arc::new(AtomicUsize::new(0));
+    let total_reads = Arc::new(AtomicUsize::new(0));
+    let counting_io = CountingRimIO::new(
+        SliceRimIO::new(&disk_buf),
+        total_bytes.clone(),
+        total_reads.clone(),
+    );
+
+    // IsoVfs::open() should only validate the PVD (1 sector = 2048 bytes) without indexing directories.
+    let mut vfs = IsoVfs::open(counting_io).unwrap();
+    assert_eq!(total_bytes.load(Ordering::SeqCst), ISO_SECTOR_SIZE);
+    assert_eq!(total_reads.load(Ordering::SeqCst), 1);
+
+    // First lookup triggers on-demand indexing and serves the file.
+    assert_eq!(
+        vfs.read_file("subdir/nested.txt").unwrap(),
+        b"Nested content"
+    );
+    assert!(total_bytes.load(Ordering::SeqCst) > ISO_SECTOR_SIZE);
+}
+
+#[test]
 fn test_iso_fallible_try_new_and_unsupported_incremental_mutation() {
     let meta = IsoMeta::default();
     let mut empty_buf = [0u8; 100 * ISO_SECTOR_SIZE];

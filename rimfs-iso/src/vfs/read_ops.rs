@@ -210,6 +210,15 @@ pub(crate) fn open_el_torito_efi_image<IO: RimRead + ?Sized>(
     }
 }
 
+/// Validates the ISO 9660 Primary Volume Descriptor (sector 16) without indexing the directory tree.
+pub(crate) fn validate_pvd<IO: RimRead + ?Sized>(io: &mut IO) -> FsResolverResult<()> {
+    let pvd_buf: IsoVolumeDescriptor = io.read_struct(16 * ISO_SECTOR_SIZE as u64)?;
+    if &pvd_buf.standard_id != ISO_STANDARD_ID || pvd_buf.kind != VD_PRIMARY {
+        return Err(FsResolverError::Invalid("Not a valid ISO 9660 image"));
+    }
+    Ok(())
+}
+
 /// Loads the ISO 9660 / Joliet / Rock Ridge directory tree into a `PathIndex`.
 pub(crate) fn load_index<IO: RimRead + ?Sized>(
     io: &mut IO,

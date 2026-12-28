@@ -382,3 +382,55 @@ fn disk_session_open_vfs_handles_reuse_session_and_propagate_mutations() {
         assert_eq!(vfs.read_file("/multi/b.txt").unwrap(), b"second");
     }
 }
+
+#[test]
+fn nested_disk_session_opens_image_directly_from_vfs_open_file() {
+    // 1. Build a small inner FAT12 image containing a file.
+    let inner_meta = FatMeta::new_fat12(1440 * 1024, Some("INNER")).unwrap();
+    let mut inner_bytes = vec![0u8; 1440 * 1024];
+    {
+        let mut io = MemRimIO::new(&mut inner_bytes);
+        FatFormatter::new(&mut io, &inner_meta)
+            .format(false)
+            .unwrap();
+    }
+    let mut inner_builder =
+        DiskSession::from_vec(inner_bytes, SessionMode::ReadWrite, None).unwrap();
+    inner_builder
+        .write_file_bytes(
+            None,
+            "/secret.txt",
+            b"inside nested disk image!",
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+    let inner_img = inner_builder.into_vec().unwrap();
+
+    // 2. Embed the inner .img inside an outer FAT32 disk session.
+    let outer_bytes = make_fat32_bytes(33 * 1024 * 1024, "OUTER");
+    let mut outer = DiskSession::from_vec(outer_bytes, SessionMode::ReadWrite, None).unwrap();
+    outer
+        .create_dir(None, "/images", &FileAttributes::new_dir())
+        .unwrap();
+    outer
+        .write_file_bytes(
+            None,
+            "/images/inner.img",
+            &inner_img,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+
+    // 3. Open the inner image recursively directly from the borrowed `vfs.open_file()` stream.
+    let mut outer_vfs = outer.open_vfs_read(None).unwrap();
+    let nested_stream = outer_vfs.open_file("/images/inner.img").unwrap();
+    let mut nested_session =
+        DiskSession::from_read(nested_stream, SessionMode::ReadOnly, None).unwrap();
+
+    assert_eq!(
+        nested_session.read_file(None, "/secret.txt").unwrap(),
+        b"inside nested disk image!"
+    );
+}

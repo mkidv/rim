@@ -73,17 +73,15 @@ impl<IO> IsoVfs<IO> {
 }
 
 impl<IO: RimRead> IsoVfs<IO> {
+    /// Opens an ISO 9660 image lazily by validating only the Primary Volume Descriptor (sector 16).
+    ///
+    /// The full directory tree index is built on demand on the first lookup (`stat`, `read_dir`,
+    /// `open_file`, or `read_link`).
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
         let len = io.total_size().unwrap_or(0);
         let meta = IsoMeta::new(len, None)?;
-        let index = read_ops::load_index(&mut io)?;
-        Ok(Self {
-            io,
-            meta,
-            create_mode: false,
-            guard: VfsMutationGuard::new(),
-            cached_index: Some(index),
-        })
+        read_ops::validate_pvd(&mut io)?;
+        Ok(Self::new(io, meta))
     }
 
     fn ensure_index(&mut self) -> FsVfsResult<&PathIndex<IsoResolvedEntry>> {

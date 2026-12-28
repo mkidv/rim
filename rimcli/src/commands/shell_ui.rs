@@ -45,7 +45,7 @@ enum InputMode {
 }
 
 struct ExplorerApp {
-    session: DiskSession,
+    session: DiskSession<'static>,
     partitions: Vec<PartitionSummary>,
     part_state: ListState,
     active_part: Option<usize>,
@@ -66,7 +66,10 @@ struct ExplorerApp {
 }
 
 impl ExplorerApp {
-    fn new(mut session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<Self> {
+    fn new(
+        mut session: DiskSession<'static>,
+        initial_partition: Option<usize>,
+    ) -> anyhow::Result<Self> {
         let partitions = session.summarize_partitions()?;
         let active_idx = initial_partition
             .and_then(|p| partitions.iter().position(|x| x.index == p))
@@ -409,7 +412,10 @@ impl ExplorerApp {
     }
 }
 
-pub fn run_tui(session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<()> {
+pub fn run_tui(
+    session: DiskSession<'static>,
+    initial_partition: Option<usize>,
+) -> anyhow::Result<()> {
     let mut app = ExplorerApp::new(session, initial_partition)?;
 
     enable_raw_mode()?;

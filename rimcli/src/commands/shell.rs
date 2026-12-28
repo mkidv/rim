@@ -135,7 +135,7 @@ fn print_help() {
     println!("  exit | quit           Exit shell");
 }
 
-fn run_repl(mut session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<()> {
+fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> anyhow::Result<()> {
     let partitions = session.summarize_partitions()?;
     let mut active_part: Option<usize> = if let Some(p) = initial_partition {
         Some(p)
