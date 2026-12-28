@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use colored::Colorize;
 use rimfs::core::checker::ReportDisplayOpts;
 
-use crate::session::{DiskSession, SessionMode};
+use rimdisk::{DiskSession, SessionMode};
 
 pub fn run(image: PathBuf, _verbose: u8) -> anyhow::Result<()> {
     println!(
@@ -15,7 +15,7 @@ pub fn run(image: PathBuf, _verbose: u8) -> anyhow::Result<()> {
         format!("🔍 Checking disk image: {}", image.display()).bold()
     );
 
-    let session = DiskSession::open(&image, SessionMode::ReadOnly)?;
+    let mut session = DiskSession::open(&image, SessionMode::ReadOnly)?;
     println!(
         "Container: {}  Scheme: {}",
         format!("{:?}", session.container_format()).cyan(),

@@ -2,7 +2,9 @@
 
 //! Execution report summarizing transferred bytes, files, and skipped items.
 
-use std::time::Duration;
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+use alloc::{string::String, vec::Vec};
+use core::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyWarningKind {

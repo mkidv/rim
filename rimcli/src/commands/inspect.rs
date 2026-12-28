@@ -6,12 +6,12 @@ use std::path::Path;
 
 use colored::Colorize;
 
-use crate::session::{DiskSession, SessionMode};
 use crate::ui::badge::fs_name_badge;
 use crate::ui::format::pretty_bytes;
+use rimdisk::{DiskSession, SessionMode};
 
 pub fn run(image: &Path) -> anyhow::Result<()> {
-    let session = DiskSession::open(image, SessionMode::ReadOnly)?;
+    let mut session = DiskSession::open(image, SessionMode::ReadOnly)?;
     let partitions = session.summarize_partitions()?;
 
     println!(

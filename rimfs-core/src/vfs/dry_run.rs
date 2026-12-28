@@ -4,14 +4,16 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use rimfs_core::resolver::attr::FileAttributes;
-use rimfs_core::vfs::{
+use rimio::RimRead;
+use rimio::prelude::ReadOnlyFileRimIO;
+
+use crate::resolver::attr::FileAttributes;
+use crate::vfs::{
     AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, StdVfs, VfsCapabilities,
     VfsMutationGuard, VfsStat, normalize_vfs_path,
 };
-use rimio::RimRead;
 
-/// In-memory simulation [`FsVfsMut`] for Host destinations in dry-run mode.
+/// In-memory simulation [`FsVfsMut`] for host destinations in dry-run mode.
 ///
 /// Validates path confinement, existing destination entries, overwrite semantics,
 /// and source streaming integrity without creating or modifying anything on disk.
@@ -98,7 +100,7 @@ impl FsVfs for DryRunVfs {
             std::io::ErrorKind::NotFound => FsVfsError::NotFound,
             _ => FsVfsError::IO(rimio::RimIOError::Other("Failed to open host file")),
         })?;
-        let ro = rimio::prelude::ReadOnlyFileRimIO::from_file(file)?;
+        let ro = ReadOnlyFileRimIO::from_file(file)?;
         Ok(Box::new(ro))
     }
 }
@@ -116,9 +118,6 @@ impl FsVfsMut for DryRunVfs {
                 return Err(FsVfsError::InvalidPath(
                     "Cannot traverse through existing symlink",
                 ));
-            }
-            if meta.is_file() {
-                return Err(FsVfsError::AlreadyExists);
             }
             return Err(FsVfsError::AlreadyExists);
         }
@@ -143,7 +142,6 @@ impl FsVfsMut for DryRunVfs {
                 return Err(FsVfsError::AlreadyExists);
             }
         }
-        // Drain source in 64 KiB chunks to verify stream integrity and fire progress callbacks
         let mut buf = [0u8; 64 * 1024];
         let mut offset = 0u64;
         while offset < size {

@@ -2,9 +2,12 @@
 
 //! Copy operation error types and policy violations.
 
-use rimfs_core::errors::{FsInjectorError, FsResolverError};
-use rimfs_core::vfs::FsVfsError;
-use std::fmt;
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+use alloc::string::String;
+use core::fmt;
+
+use crate::errors::{FsInjectorError, FsResolverError};
+use crate::vfs::FsVfsError;
 
 #[derive(Debug)]
 pub enum CopyError {
@@ -32,6 +35,7 @@ pub enum CopyError {
         path: String,
         details: String,
     },
+    #[cfg(feature = "std")]
     IO(std::io::Error),
     Other(String),
 }
@@ -64,12 +68,14 @@ impl fmt::Display for CopyError {
             Self::UnsupportedFeature { path, details } => {
                 write!(f, "Unsupported feature at '{path}': {details}")
             }
+            #[cfg(feature = "std")]
             Self::IO(e) => write!(f, "I/O error: {e}"),
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
 }
 
+#[cfg(feature = "std")]
 impl std::error::Error for CopyError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -82,6 +88,7 @@ impl std::error::Error for CopyError {
     }
 }
 
+#[cfg(feature = "std")]
 impl From<std::io::Error> for CopyError {
     fn from(e: std::io::Error) -> Self {
         Self::IO(e)

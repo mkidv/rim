@@ -11,8 +11,8 @@ use rimfs::core::utils::path_utils::join_paths;
 use rimfs::core::vfs::{FsVfs, VfsDirEntry};
 
 use crate::copy::endpoint::CopyEndpoint;
-use crate::session::{DiskSession, SessionMode};
 use crate::ui::format::pretty_bytes;
+use rimdisk::{DiskSession, SessionMode};
 
 /// Dispatches a read-only VFS closure on either a host path or a disk image endpoint.
 fn with_endpoint_vfs<T, F>(target: &str, mut f: F) -> anyhow::Result<T>
@@ -26,19 +26,38 @@ where
     }
     if !ep.is_explicit_image
         && ep.host_path.is_file()
-        && let Ok(session) = DiskSession::open(&ep.host_path, SessionMode::ReadOnly)
+        && let Ok(mut session) = DiskSession::open(&ep.host_path, SessionMode::ReadOnly)
     {
         // Try opening as an image/archive; if unrecognized, fall back to plain host file.
-        if let Ok(res) = session.with_vfs_read(ep.partition, |vfs| f(vfs, &ep.internal_path)) {
-            return Ok(res);
+        let mut inner_err: Option<anyhow::Error> = None;
+        match session.with_vfs_read(ep.partition, |vfs| match f(vfs, &ep.internal_path) {
+            Ok(res) => Ok(Some(res)),
+            Err(e) => {
+                inner_err = Some(e);
+                Ok(None)
+            }
+        }) {
+            Ok(Some(res)) => return Ok(res),
+            Ok(None) => return Err(inner_err.unwrap()),
+            Err(_) => {}
         }
         let mut host = StdVfs::new();
         let path_str = ep.host_path.to_string_lossy().to_string();
         return f(&mut host, &path_str);
     }
 
-    let session = DiskSession::open(&ep.host_path, SessionMode::ReadOnly)?;
-    session.with_vfs_read(ep.partition, |vfs| f(vfs, &ep.internal_path))
+    let mut session = DiskSession::open(&ep.host_path, SessionMode::ReadOnly)?;
+    let mut inner_err: Option<anyhow::Error> = None;
+    match session.with_vfs_read(ep.partition, |vfs| match f(vfs, &ep.internal_path) {
+        Ok(res) => Ok(Some(res)),
+        Err(e) => {
+            inner_err = Some(e);
+            Ok(None)
+        }
+    })? {
+        Some(res) => Ok(res),
+        None => Err(inner_err.unwrap()),
+    }
 }
 
 fn format_entry_name(entry: &VfsDirEntry) -> String {

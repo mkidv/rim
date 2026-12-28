@@ -5,15 +5,20 @@
 //! Uses single-pass `FsVfs::read_dir_entries` and path-native `FsVfsMut` mutations
 //! with dynamic capability checks (`can_replace`, `case_sensitive`, `can_batch`, `can_read`).
 
-use std::collections::HashMap;
-use std::time::Instant;
-
-use rimfs_core::resolver::attr::{FileAttributes, NodeKind};
-use rimfs_core::utils::path_utils::{
-    extract_name_from_path, is_wildcard, join_paths, strip_wildcard,
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
 };
-use rimfs_core::vfs::{FsVfs, FsVfsError, FsVfsMut, normalize_vfs_path};
+#[cfg(feature = "std")]
+use std::{collections::BTreeMap, time::Instant};
+
 use rimio::prelude::{RimIOResult, RimRead};
+
+use crate::resolver::attr::{FileAttributes, NodeKind};
+use crate::utils::path_utils::{extract_name_from_path, is_wildcard, join_paths, strip_wildcard};
+use crate::vfs::{FsVfs, FsVfsError, FsVfsMut, normalize_vfs_path};
 
 use super::error::{CopyError, CopyResult};
 use super::options::{CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy};
@@ -113,6 +118,7 @@ pub fn copy_vfs(
     options: &CopyOptions,
     mut progress: Option<&mut dyn FnMut(CopyEvent<'_>)>,
 ) -> CopyResult<CopyReport> {
+    #[cfg(feature = "std")]
     let start_time = Instant::now();
     let mut report = CopyReport::default();
 
@@ -139,7 +145,10 @@ pub fn copy_vfs(
         report.files_copied = counts.files as u64;
         report.symlinks_created = counts.symlinks as u64;
         report.bytes_transferred = counts.bytes;
-        report.duration = start_time.elapsed();
+        #[cfg(feature = "std")]
+        {
+            report.duration = start_time.elapsed();
+        }
         return Ok(report);
     }
 
@@ -168,7 +177,7 @@ pub fn copy_vfs(
         })?)
     };
 
-    // Use batch mode when supported and not doing in-place replacement (ExFAT batch disallows overwrite=true)
+    // Use batch mode when supported and not doing in-place replacement (FAT/exFAT batch disallow overwrite=true)
     let use_batch = caps.can_batch && effective_opts.overwrite_policy != OverwritePolicy::Replace;
     if use_batch {
         dst.begin_batch().map_err(|e| CopyError::Vfs {
@@ -228,7 +237,10 @@ pub fn copy_vfs(
         })?;
     }
 
-    report.duration = start_time.elapsed();
+    #[cfg(feature = "std")]
+    {
+        report.duration = start_time.elapsed();
+    }
     Ok(report)
 }
 
@@ -246,7 +258,7 @@ fn copy_dir_children(
         source: e,
     })?;
 
-    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
 
     for entry in entries {
         if !options.destination_case_sensitive && options.detect_case_collisions {
@@ -381,9 +393,7 @@ fn copy_single_entry(
                         });
                     }
                 },
-                Err(FsVfsError::Unsupported(_)) => {
-                    // Fall through to unsupported_policy handling below
-                }
+                Err(FsVfsError::Unsupported(_)) => {}
                 Err(e) => {
                     return Err(CopyError::Vfs {
                         path: dst_path.to_string(),

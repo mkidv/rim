@@ -2,7 +2,9 @@
 
 //! Overwrite policy, metadata preservation, and symlink copy options.
 
-use std::str::FromStr;
+#[cfg(all(not(feature = "std"), feature = "alloc"))]
+use alloc::{format, string::String};
+use core::str::FromStr;
 
 /// Policy for handling entry metadata (timestamps, unix permissions/modes, ownership).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,7 +100,7 @@ pub struct CopyOptions {
     pub detect_case_collisions: bool,
     /// Whether the destination filesystem is case-sensitive (e.g. EXT4, Tar, Zip vs FAT, exFAT, NTFS).
     pub destination_case_sensitive: bool,
-    /// Whether the destination injector supports in-place replacement (true only for Host / StdInjector).
+    /// Whether the destination VFS supports in-place replacement.
     pub destination_supports_replace: bool,
 }
 

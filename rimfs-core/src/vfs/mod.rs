@@ -19,12 +19,22 @@ use crate::resolver::attr::{FileAttributes, NodeKind};
 use crate::resolver::node::{FsNode, FsNodeCounts};
 use crate::utils::path_utils::{extract_name_from_path, is_wildcard, join_paths, strip_wildcard};
 
+pub mod copy;
+#[cfg(feature = "std")]
+pub mod dry_run;
 pub mod errors;
 pub mod path;
 pub mod registry;
 #[cfg(feature = "std")]
 pub mod std_vfs;
 pub mod types;
+
+pub use copy::{
+    CopyError, CopyEvent, CopyOptions, CopyReport, CopyResult, CopyWarning, CopyWarningKind,
+    MetadataPolicy, OverwritePolicy, ProgressCallback, UnsupportedMetadataPolicy, copy_vfs,
+};
+#[cfg(feature = "std")]
+pub use dry_run::DryRunVfs;
 
 pub use errors::{FsVfsError, FsVfsResult};
 pub use path::{is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name};

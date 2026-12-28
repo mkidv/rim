@@ -4,11 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use rimcli::copy::options::{
-    CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy,
+use rimcli::copy::{
+    CopyError, CopyOptions, CopyWarningKind, DryRunVfs, MetadataPolicy, OverwritePolicy,
+    UnsupportedMetadataPolicy, copy_vfs,
 };
-use rimcli::copy::report::CopyWarningKind;
-use rimcli::copy::{CopyError, DryRunVfs, copy_vfs};
 
 use rimfs::core::formatter::FsFormatter;
 use rimfs::core::injector::FsTreeInjector;

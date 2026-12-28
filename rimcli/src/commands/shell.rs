@@ -12,8 +12,8 @@ use rimfs::core::utils::path_utils::join_paths;
 use rimfs::core::vfs::FsVfs;
 use rimio::prelude::ReadOnlyFileRimIO;
 
-use crate::session::{DiskSession, SessionMode};
 use crate::ui::format::pretty_bytes;
+use rimdisk::{DiskSession, SessionMode};
 
 pub fn run(
     image: &Path,
@@ -135,7 +135,7 @@ fn print_help() {
     println!("  exit | quit           Exit shell");
 }
 
-fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<()> {
+fn run_repl(mut session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<()> {
     let partitions = session.summarize_partitions()?;
     let mut active_part: Option<usize> = if let Some(p) = initial_partition {
         Some(p)
@@ -155,7 +155,7 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
     println!(
         "{} {} [{}] ({}, {} partition(s)) — type 'help' for commands.",
         "RIM Shell".bold().cyan(),
-        session.path().display().to_string().bold(),
+        session.label().bold(),
         mode_tag,
         session.container_format().to_string().green(),
         partitions.len()
@@ -233,7 +233,7 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                 Ok(false)
             }
             "info" => {
-                println!("  Image     : {}", session.path().display());
+                println!("  Image     : {}", session.label());
                 println!("  Container : {}", session.container_format());
                 println!("  Scheme    : {}", session.scheme_name());
                 println!("  Mode      : {:?}", session.mode());
@@ -252,15 +252,10 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
             "cd" => {
                 let target = args.first().copied().unwrap_or("/");
                 let next = resolve_shell_path(&cwd, target);
-                session.with_vfs_read(active_part, |vfs| {
-                    let st = vfs
-                        .stat(&next)
-                        .map_err(|e| anyhow::anyhow!("cd '{next}': {e}"))?;
-                    if !st.is_dir() {
-                        anyhow::bail!("Not a directory: {next}");
-                    }
-                    Ok(())
-                })?;
+                let st = session.stat(active_part, &next)?;
+                if !st.is_dir() {
+                    anyhow::bail!("Not a directory: {next}");
+                }
                 cwd = next;
                 Ok(false)
             }
@@ -277,30 +272,25 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                 let path = target_arg
                     .map(|t| resolve_shell_path(&cwd, t))
                     .unwrap_or_else(|| cwd.clone());
-                session.with_vfs_read(active_part, |vfs| {
-                    let entries = vfs
-                        .read_dir_entries(&path)
-                        .map_err(|e| anyhow::anyhow!("ls '{path}': {e}"))?;
-                    for e in entries {
-                        let name = match e.stat.kind() {
-                            NodeKind::Directory => format!("{}/", e.name.blue().bold()),
-                            NodeKind::Symlink => e.name.cyan().to_string(),
-                            _ => e.name.clone(),
-                        };
-                        if long {
-                            let sz = e
-                                .stat
-                                .size
-                                .map(|s| format!("{:>10}", pretty_bytes(s)))
-                                .unwrap_or_else(|| format!("{:>10}", "-"));
-                            let k = if e.stat.is_dir() { 'd' } else { '-' };
-                            println!("{k}  {sz}  {name}");
-                        } else {
-                            println!("{name}");
-                        }
+                let entries = session.read_dir_entries(active_part, &path)?;
+                for e in entries {
+                    let name = match e.stat.kind() {
+                        NodeKind::Directory => format!("{}/", e.name.blue().bold()),
+                        NodeKind::Symlink => e.name.cyan().to_string(),
+                        _ => e.name.clone(),
+                    };
+                    if long {
+                        let sz = e
+                            .stat
+                            .size
+                            .map(|s| format!("{:>10}", pretty_bytes(s)))
+                            .unwrap_or_else(|| format!("{:>10}", "-"));
+                        let k = if e.stat.is_dir() { 'd' } else { '-' };
+                        println!("{k}  {sz}  {name}");
+                    } else {
+                        println!("{name}");
                     }
-                    Ok(())
-                })?;
+                }
                 Ok(false)
             }
             "tree" => {
@@ -308,10 +298,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .first()
                     .map(|t| resolve_shell_path(&cwd, t))
                     .unwrap_or_else(|| cwd.clone());
-                fn walk(vfs: &mut dyn FsVfs, path: &str, prefix: &str) -> anyhow::Result<()> {
-                    let entries = vfs
-                        .read_dir_entries(path)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                fn walk(vfs: &mut dyn FsVfs, path: &str, prefix: &str) -> rimdisk::DiskResult<()> {
+                    let entries = vfs.read_dir_entries(path)?;
                     let total = entries.len();
                     for (i, e) in entries.into_iter().enumerate() {
                         let last = i + 1 == total;
@@ -336,16 +324,11 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: stat <path>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.with_vfs_read(active_part, |vfs| {
-                    let st = vfs
-                        .stat(&path)
-                        .map_err(|e| anyhow::anyhow!("stat '{path}': {e}"))?;
-                    println!("  Path : {path}");
-                    println!("  Kind : {:?}", st.kind());
-                    println!("  Size : {:?}", st.size);
-                    println!("  Attr : {:?}", st.attr);
-                    Ok(())
-                })?;
+                let st = session.stat(active_part, &path)?;
+                println!("  Path : {path}");
+                println!("  Kind : {:?}", st.kind());
+                println!("  Size : {:?}", st.size);
+                println!("  Attr : {:?}", st.attr);
                 Ok(false)
             }
             "cat" => {
@@ -353,16 +336,11 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: cat <file>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.with_vfs_read(active_part, |vfs| {
-                    let bytes = vfs
-                        .read_file(&path)
-                        .map_err(|e| anyhow::anyhow!("cat '{path}': {e}"))?;
-                    io::stdout().write_all(&bytes)?;
-                    if !bytes.ends_with(b"\n") {
-                        println!();
-                    }
-                    Ok(())
-                })?;
+                let bytes = session.read_file(active_part, &path)?;
+                io::stdout().write_all(&bytes)?;
+                if !bytes.ends_with(b"\n") {
+                    println!();
+                }
                 Ok(false)
             }
             "hexdump" => {
@@ -371,13 +349,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .ok_or_else(|| anyhow::anyhow!("Usage: hexdump <file> [max_bytes]"))?;
                 let max_bytes: usize = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(256);
                 let path = resolve_shell_path(&cwd, target);
-                session.with_vfs_read(active_part, |vfs| {
-                    let bytes = vfs
-                        .read_file(&path)
-                        .map_err(|e| anyhow::anyhow!("hexdump '{path}': {e}"))?;
-                    print!("{}", format_hexdump(&bytes, max_bytes));
-                    Ok(())
-                })?;
+                let bytes = session.read_file(active_part, &path)?;
+                print!("{}", format_hexdump(&bytes, max_bytes));
                 Ok(false)
             }
             "get" => {
@@ -389,18 +362,14 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .ok_or_else(|| anyhow::anyhow!("Usage: get <vfs_file> <host_dst>"))?;
                 let path = resolve_shell_path(&cwd, src);
                 session.with_vfs_read(active_part, |vfs| {
-                    let mut reader = vfs
-                        .open_file(&path)
-                        .map_err(|e| anyhow::anyhow!("open '{path}': {e}"))?;
-                    let total = reader.total_size().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let mut reader = vfs.open_file(&path)?;
+                    let total = reader.total_size()?;
                     let mut out = File::create(dst)?;
                     let mut buf = [0u8; 65536];
                     let mut off = 0u64;
                     while off < total {
                         let chunk = ((total - off) as usize).min(buf.len());
-                        reader
-                            .read_at(off, &mut buf[..chunk])
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        reader.read_at(off, &mut buf[..chunk])?;
                         out.write_all(&buf[..chunk])?;
                         off += chunk as u64;
                     }
@@ -430,8 +399,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                         size,
                         &FileAttributes::new_file(),
                         true,
-                    )
-                    .map_err(|e| anyhow::anyhow!("put '{dst_path}': {e}"))?;
+                    )?;
+                    vfs.sync()?;
                     println!("Wrote {} ({}) -> {dst_path}", host_src, pretty_bytes(size));
                     Ok(())
                 })?;
@@ -442,12 +411,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: mkdir <dir>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.with_vfs_mut(active_part, |vfs| {
-                    vfs.create_dir(&path, &FileAttributes::new_dir())
-                        .map_err(|e| anyhow::anyhow!("mkdir '{path}': {e}"))?;
-                    println!("Created directory {path}");
-                    Ok(())
-                })?;
+                session.create_dir(active_part, &path, &FileAttributes::new_dir())?;
+                println!("Created directory {path}");
                 Ok(false)
             }
             "rm" => {
@@ -455,12 +420,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: rm <path>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.with_vfs_mut(active_part, |vfs| {
-                    vfs.remove(&path)
-                        .map_err(|e| anyhow::anyhow!("rm '{path}': {e}"))?;
-                    println!("Removed {path}");
-                    Ok(())
-                })?;
+                session.remove(active_part, &path)?;
+                println!("Removed {path}");
                 Ok(false)
             }
             "mv" => {
@@ -472,12 +433,8 @@ fn run_repl(session: DiskSession, initial_partition: Option<usize>) -> anyhow::R
                     .ok_or_else(|| anyhow::anyhow!("Usage: mv <from> <to>"))?;
                 let from_p = resolve_shell_path(&cwd, from);
                 let to_p = resolve_shell_path(&cwd, to);
-                session.with_vfs_mut(active_part, |vfs| {
-                    vfs.rename(&from_p, &to_p)
-                        .map_err(|e| anyhow::anyhow!("mv '{from_p}' -> '{to_p}': {e}"))?;
-                    println!("Moved {from_p} -> {to_p}");
-                    Ok(())
-                })?;
+                session.rename(active_part, &from_p, &to_p)?;
+                println!("Moved {from_p} -> {to_p}");
                 Ok(false)
             }
             "check" => {

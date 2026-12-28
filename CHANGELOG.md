@@ -11,14 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 *   **Unified VFS & Modular Driver Registry (`rimfs-core`, `rimfs`)**:
     *   Introduce object-safe, `no_std + alloc` `FsVfs` and `FsVfsMut` traits, `VfsCapabilities`, `VfsStat`, `VfsDirEntry`, `FsDriver`, `FsRegistry`, `VfsMutationGuard`, `MutationState`, and `ProbeMatch`, eliminating any global filesystem enum.
     *   Add `rimfs::default_registry()` registering all 7 filesystem drivers (`FAT`, `exFAT`, `EXT2/3/4`, `NTFS`, `ISO 9660`, `ZIP`, `TAR`) with strict read-only signature probing and read-only integrity checking via `RimRead`.
-    *   Add `StdVfs` host filesystem backend (`feature = "std"`) with strict root confinement (rejecting `..`, NUL, ADS/drive prefixes, intermediate symlink escapes, and canonical root escapes) and full metadata/symlink support.
+    *   Add `StdVfs` host filesystem backend (`feature = "std"`) with strict root confinement (rejecting `..`, NUL, ADS/drive prefixes, intermediate symlink escapes, and canonical root escapes) and full metadata/symlink support, plus `DryRunVfs` and `no_std + alloc` VFS-to-VFS copy engine (`copy_vfs`, `CopyOptions`, `CopyReport`, `CopyError`, `CopyEvent`).
     *   Add `FsTreeInjector::inject_tree_from_vfs` (and 2-pass `IsoInjector::inject_tree_from_vfs`) for direct streaming VFS tree injection without intermediate resolver adapters.
+*   **Portable Disk Session Crate (`rimdisk`)**:
+    *   Add new `no_std + alloc` crate `rimdisk` (with optional `std` host file constructors) providing `DiskSession` over any `RimRead`/`RimIO` backend, persistent in-memory 4 KiB sandbox overlay (`SessionMode::Sandbox` + `discard_sandbox`), `Poisoned` state propagation, ergonomic VFS shortcuts, and high-level transfer helpers (`copy_between_sessions`, `copy_from_host`, `copy_to_host`).
 *   **Interactive CRUD & Batch Mode Across All Engines**:
     *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch transactions (`begin_batch` / `commit_batch` / `abort_batch`), block/cluster/inode/MFT record deallocation, and poison-state safety.
     *   **TAR / ZIP / ISO 9660**: Streaming create-only `FsVfsMut` batch authoring (`new_mut`).
 *   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
-    *   Add `DiskSession` supporting read-only (`RO`), read-write (`--rw`), and persistent in-memory sandbox (`--sandbox`) modes with `Poisoned` state propagation.
-    *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands.
+    *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands backed by `rimdisk::DiskSession`.
     *   Add interactive `rim shell` REPL (`parts`, `use`, `info`, `pwd`, `cd`, `ls`, `tree`, `stat`, `cat`, `hexdump`, `get`, `put`, `mkdir`, `rm`, `mv`, `check`) and optional `ratatui` TUI explorer (`rim shell --ui` behind `--features ui`).
 *   **Benchmarks**: Add multi-engine VFS vs Resolver Criterion benchmark suite (`rimfs/benches/vfs_bench.rs`).
 

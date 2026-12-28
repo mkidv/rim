@@ -5,7 +5,6 @@
 mod cli;
 mod commands;
 pub mod copy;
-pub mod session;
 pub mod ui;
 
 use clap::Parser;

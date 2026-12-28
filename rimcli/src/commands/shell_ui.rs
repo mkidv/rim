@@ -24,8 +24,8 @@ use rimfs::core::vfs::{VfsCapabilities, VfsDirEntry, VfsStat};
 use rimio::prelude::ReadOnlyFileRimIO;
 
 use crate::commands::shell::{format_hexdump, resolve_shell_path};
-use crate::session::{DiskSession, PartitionSummary, SessionMode};
 use crate::ui::format::pretty_bytes;
+use rimdisk::{DiskSession, PartitionSummary, SessionMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusPane {
@@ -66,7 +66,7 @@ struct ExplorerApp {
 }
 
 impl ExplorerApp {
-    fn new(session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<Self> {
+    fn new(mut session: DiskSession, initial_partition: Option<usize>) -> anyhow::Result<Self> {
         let partitions = session.summarize_partitions()?;
         let active_idx = initial_partition
             .and_then(|p| partitions.iter().position(|x| x.index == p))
@@ -132,9 +132,7 @@ impl ExplorerApp {
         match self.session.with_vfs_read(self.active_part, |vfs| {
             let id = vfs.identifier().to_string();
             let caps = vfs.capabilities();
-            let entries = vfs
-                .read_dir_entries(&cwd)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let entries = vfs.read_dir_entries(&cwd)?;
             Ok((id, caps, entries))
         }) {
             Ok((id, caps, entries)) => {
@@ -196,16 +194,12 @@ impl ExplorerApp {
         }
 
         match self.session.with_vfs_read(self.active_part, |vfs| {
-            let mut reader = vfs
-                .open_file(&full_path)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let total = reader.total_size().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut reader = vfs.open_file(&full_path)?;
+            let total = reader.total_size()?;
             let cap = (total as usize).min(16384);
             let mut buf = vec![0u8; cap];
             if cap > 0 {
-                reader
-                    .read_at(0, &mut buf)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                reader.read_at(0, &mut buf)?;
             }
             Ok((total, buf))
         }) {
@@ -293,18 +287,14 @@ impl ExplorerApp {
         }
         let full_path = resolve_shell_path(&self.cwd, &entry.name);
         match self.session.with_vfs_read(self.active_part, |vfs| {
-            let mut reader = vfs
-                .open_file(&full_path)
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let total = reader.total_size().map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut reader = vfs.open_file(&full_path)?;
+            let total = reader.total_size()?;
             let mut out = File::create(host_dst)?;
             let mut buf = [0u8; 65536];
             let mut off = 0u64;
             while off < total {
                 let chunk = ((total - off) as usize).min(buf.len());
-                reader
-                    .read_at(off, &mut buf[..chunk])
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                reader.read_at(off, &mut buf[..chunk])?;
                 out.write_all(&buf[..chunk])?;
                 off += chunk as u64;
             }
@@ -351,8 +341,9 @@ impl ExplorerApp {
                     size,
                     &FileAttributes::new_file(),
                     true,
-                )
-                .map_err(|e| anyhow::anyhow!("{e}"))
+                )?;
+                vfs.sync()?;
+                Ok(())
             })?;
             Ok(size)
         })();
@@ -372,10 +363,10 @@ impl ExplorerApp {
             return;
         }
         let target = resolve_shell_path(&self.cwd, name);
-        match self.session.with_vfs_mut(self.active_part, |vfs| {
-            vfs.create_dir(&target, &FileAttributes::new_dir())
-                .map_err(|e| anyhow::anyhow!("{e}"))
-        }) {
+        match self
+            .session
+            .create_dir(self.active_part, &target, &FileAttributes::new_dir())
+        {
             Ok(()) => {
                 self.status_msg = format!("Created {target}");
                 self.reload_dir();
@@ -392,9 +383,7 @@ impl ExplorerApp {
             return;
         }
         let to = resolve_shell_path(&self.cwd, to_input);
-        match self.session.with_vfs_mut(self.active_part, |vfs| {
-            vfs.rename(from, &to).map_err(|e| anyhow::anyhow!("{e}"))
-        }) {
+        match self.session.rename(self.active_part, from, &to) {
             Ok(()) => {
                 self.status_msg = format!("Renamed {from} -> {to}");
                 self.reload_dir();
@@ -408,9 +397,7 @@ impl ExplorerApp {
             self.status_msg = "Read-only session — reopen with --rw or --sandbox".to_string();
             return;
         }
-        match self.session.with_vfs_mut(self.active_part, |vfs| {
-            vfs.remove(target).map_err(|e| anyhow::anyhow!("{e}"))
-        }) {
+        match self.session.remove(self.active_part, target) {
             Ok(()) => {
                 self.status_msg = format!("Removed {target}");
                 self.reload_dir();
@@ -661,7 +648,7 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, app: &mut ExplorerApp) {
                 .bg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(format!(" {} ", app.session.path().display())),
+        Span::raw(format!(" {} ", app.session.label())),
         Span::styled(
             mode_label,
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),

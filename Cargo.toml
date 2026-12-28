@@ -3,6 +3,7 @@ resolver = "3"
 
 members = [
     "rimcli",
+    "rimdisk",
     "rimgen",
     "rimimg",
     "rimhost",
@@ -22,7 +23,7 @@ members = [
     "examples/wasm-synth",
 ]
 
-default-members = ["rimcli", "rimgen", "rimimg", "rimhost", "rimfs-core", "rimfs-fat", "rimfs-exfat", "rimfs-ext", "rimfs-ntfs", "rimfs-tar", "rimfs-zip", "rimfs-iso", "rimfs", "rimpart", "rimio"]
+default-members = ["rimcli", "rimdisk", "rimgen", "rimimg", "rimhost", "rimfs-core", "rimfs-fat", "rimfs-exfat", "rimfs-ext", "rimfs-ntfs", "rimfs-tar", "rimfs-zip", "rimfs-iso", "rimfs", "rimpart", "rimio"]
 
 [workspace.package]
 version = "0.11.0"
@@ -36,6 +37,7 @@ categories = ["filesystem", "embedded", "no-std", "development-tools"]
 
 [workspace.dependencies]
 rimcli = { path = "rimcli", version = "0.11.0", default-features = false }
+rimdisk = { path = "rimdisk", version = "0.11.0", default-features = false }
 rimfs = { path = "rimfs", version = "0.11.0", default-features = false }
 rimfs-core = { path = "rimfs-core", version = "0.11.0", default-features = false }
 rimfs-fat = { path = "rimfs-fat", version = "0.11.0", default-features = false }

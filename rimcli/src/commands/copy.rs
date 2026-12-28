@@ -14,14 +14,10 @@ use rimfs::core::vfs::{FsVfs, StdVfs};
 use rimio::RimIO;
 use rimio::prelude::{BoundedRimIO, OverlayRimIO, StdRimIO};
 
-use crate::copy::dry_run::DryRunVfs;
-use crate::copy::endpoint::CopyEndpoint;
-use crate::copy::engine::copy_vfs;
-use crate::copy::options::{
-    CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy,
+use crate::copy::{
+    CopyEndpoint, CopyEvent, CopyOptions, CopyReport, DryRunVfs, MetadataPolicy, OverwritePolicy,
+    UnsupportedMetadataPolicy, copy_vfs,
 };
-use crate::copy::progress::CopyEvent;
-use crate::copy::report::CopyReport;
 use crate::ui::format::pretty_bytes;
 
 #[derive(Debug, Clone, Copy)]
