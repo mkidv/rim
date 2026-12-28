@@ -370,12 +370,12 @@ fn read_dir_entries<IO: RimRead + ?Sized>(
                         return Err(FsCursorError::Other(ERR_EOD));
                     }
                     _ => {
-                        if raw_primary.is_none() && raw_stream.is_none() {
-                            continue;
+                        if let (Some(p), Some(s)) = (raw_primary.take(), raw_stream.take())
+                            && let Ok(e) = ExFatEntries::from_raw(&lfn_stack, &p, &s)
+                        {
+                            entries.push(e);
                         }
                         lfn_stack.clear();
-                        raw_primary = None;
-                        raw_stream = None;
                     }
                 }
             }
@@ -482,13 +482,15 @@ pub fn find_in_dir<IO: RimRead + ?Sized>(
                         return Err(FsCursorError::Other("eod")); // Stop the entire chain
                     }
                     _ => {
-                        // Unknown entry or padding -> if an entry was being assembled, reset it
-                        if raw_primary.is_none() && raw_stream.is_none() {
-                            continue;
+                        // Deleted or non-file entry -> finalize any completed entry set first
+                        if let (Some(p), Some(s)) = (raw_primary.take(), raw_stream.take())
+                            && let Ok(e) = ExFatEntries::from_raw(&lfn_stack, &p, &s)
+                            && name_matches(&e, target, upcase)
+                        {
+                            found = Some(e);
+                            return Err(FsCursorError::Other("found"));
                         }
                         lfn_stack.clear();
-                        raw_primary = None;
-                        raw_stream = None;
                     }
                 }
             }

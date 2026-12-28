@@ -20,14 +20,18 @@ use std::{
     vec::Vec,
 };
 
-use rimio::{RimIO, RimIOError, RimRead, run::RunList};
+use rimio::{
+    RimIO, RimIOError, RimRead,
+    run::{Run, RunList},
+};
 
 use crate::allocator::{ExFatAllocator, ExFatHandle, FsAllocator};
-use crate::constant::EXFAT_EOD;
+use crate::constant::{EXFAT_ENTRY_NAME, EXFAT_ENTRY_PRIMARY, EXFAT_ENTRY_STREAM, EXFAT_EOD};
+use crate::core::bitmap::BitmapDriver;
 use crate::core::checker::VerifyReport;
 use crate::core::cursor::ClusterCursor;
 use crate::core::errors::{FsAllocatorError, FsError};
-use crate::core::fat::FatDriver;
+use crate::core::fat::{FatDriver, FatFsMeta};
 use crate::core::meta::FsMeta;
 use crate::core::resolver::{FileAttributes, FsTreeResolver};
 use crate::core::utils::stream_copy::write_stream_to_run_list;
@@ -158,9 +162,9 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
             VfsCapabilities {
                 can_read: true,
                 can_write: true,
-                can_delete: false,
-                can_rename: false,
-                can_replace: false,
+                can_delete: true,
+                can_rename: true,
+                can_replace: true,
                 can_batch: true,
                 case_sensitive: false,
                 supports_symlinks: false,
@@ -379,6 +383,148 @@ impl<IO: RimIO> ExFatVfs<IO> {
             }
             map_alloc_err(e)
         })
+    }
+
+    fn free_cluster_chain(
+        &mut self,
+        first_cluster: u32,
+        data_len: u64,
+        is_contiguous: bool,
+    ) -> FsVfsResult<()> {
+        if first_cluster < ExFatMeta::FIRST_CLUSTER {
+            return Ok(());
+        }
+        self.ensure_write_resources()?;
+
+        let cluster_chain = if is_contiguous {
+            let count = data_len.div_ceil(self.meta.unit_size()).max(1);
+            let mut rl = RunList::new();
+            rl.push(Run::new(first_cluster as u64, count));
+            rl
+        } else {
+            let mut clusters = Vec::new();
+            let mut cur = ClusterCursor::new_safe(&self.meta, first_cluster);
+            cur.for_each_cluster(&mut self.io, |_io, c| {
+                clusters.push(c);
+                Ok(())
+            })?;
+            RunList::from_units(&clusters)
+        };
+
+        // Clear FAT entries for all freed clusters (allocator writes FAT even for contiguous chains)
+        let mut fd = FatDriver::new(&self.meta);
+        for run in cluster_chain.iter() {
+            for c in run.start..(run.start + run.length) {
+                fd.write_entry(&mut self.io, c as u32, 0)?;
+            }
+        }
+        fd.flush(&mut self.io)?;
+
+        let mut bit_runs = RunList::new();
+        for run in cluster_chain.iter() {
+            if run.start >= ExFatMeta::FIRST_CLUSTER as u64 {
+                bit_runs.push(Run::new(
+                    run.start - ExFatMeta::FIRST_CLUSTER as u64,
+                    run.length,
+                ));
+            }
+        }
+        let mut bitmap = BitmapDriver::new(&self.meta);
+        bitmap.set_run_list(&mut self.io, &bit_runs, false)?;
+        bitmap.flush(&mut self.io)?;
+
+        let freed = cluster_chain.total_units();
+        if let Some(used) = self.write.used_clusters.as_mut() {
+            *used = used.saturating_sub(freed);
+        }
+        if let Some(hint) = self.write.next_free_hint.as_mut() {
+            *hint = (*hint).min(first_cluster);
+        }
+        Ok(())
+    }
+
+    fn find_entry_span_in_raw(
+        raw: &[u8],
+        target_name: &str,
+    ) -> FsVfsResult<Option<(usize, usize, ExFatEntries)>> {
+        let total_slots = raw.len() / 32;
+        let mut idx = 0usize;
+        while idx < total_slots {
+            let slot = &raw[idx * 32..(idx + 1) * 32];
+            if slot[0] == EXFAT_EOD {
+                break;
+            }
+            if slot[0] == EXFAT_ENTRY_PRIMARY {
+                let sec_count = slot[1] as usize;
+                let end = idx + 1 + sec_count;
+                if end <= total_slots && sec_count >= 2 && raw[(idx + 1) * 32] == EXFAT_ENTRY_STREAM
+                {
+                    let raw_primary = &raw[idx * 32..(idx + 1) * 32];
+                    let raw_stream = &raw[(idx + 1) * 32..(idx + 2) * 32];
+                    let mut raw_names = Vec::with_capacity(sec_count - 1);
+                    let mut valid = true;
+                    for s in (idx + 2)..end {
+                        let s_slice = &raw[s * 32..(s + 1) * 32];
+                        if s_slice[0] != EXFAT_ENTRY_NAME {
+                            valid = false;
+                            break;
+                        }
+                        let mut arr = [0u8; 32];
+                        arr.copy_from_slice(s_slice);
+                        raw_names.push(arr);
+                    }
+                    if valid
+                        && let Ok(entry) =
+                            ExFatEntries::from_raw(&raw_names, raw_primary, raw_stream)
+                        && entry.name_bytes_eq(target_name)
+                    {
+                        return Ok(Some((idx, end, entry)));
+                    }
+                }
+                idx = end.max(idx + 1);
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(None)
+    }
+
+    fn mark_span_deleted(raw: &mut [u8], start_slot: usize, end_slot: usize) {
+        for s in start_slot..end_slot {
+            raw[s * 32] &= 0x7F;
+        }
+    }
+
+    fn rebuild_entry_with_name(
+        entry: &ExFatEntries,
+        new_name: &str,
+        upcase: &UpcaseHandle,
+    ) -> FsVfsResult<ExFatEntries> {
+        let attr = entry.attr();
+        let first_cluster = entry.first_cluster();
+        let data_len = entry.stream.data_length.get();
+        let mut rebuilt = if entry.is_dir() {
+            ExFatEntries::dir_with_len(new_name, first_cluster, &attr, data_len, upcase)?
+        } else if entry.stream.is_contiguous() {
+            ExFatEntries::file_contiguous(new_name, first_cluster, data_len, &attr, upcase)?
+        } else {
+            ExFatEntries::file(new_name, first_cluster, data_len, &attr, upcase)?
+        };
+        rebuilt.stream.general_secondary_flags = entry.stream.general_secondary_flags;
+        rebuilt.stream.valid_data_length = entry.stream.valid_data_length;
+        rebuilt.primary.file_attributes = entry.primary.file_attributes;
+        rebuilt.primary.create_timestamp = entry.primary.create_timestamp;
+        rebuilt.primary.create_10ms_increment = entry.primary.create_10ms_increment;
+        rebuilt.primary.create_utc_offset = entry.primary.create_utc_offset;
+        rebuilt.primary.modify_timestamp = entry.primary.modify_timestamp;
+        rebuilt.primary.modify_10ms_increment = entry.primary.modify_10ms_increment;
+        rebuilt.primary.modify_utc_offset = entry.primary.modify_utc_offset;
+        rebuilt.primary.access_timestamp = entry.primary.access_timestamp;
+        rebuilt.primary.access_utc_offset = entry.primary.access_utc_offset;
+        rebuilt
+            .primary
+            .compute_set_checksum(&rebuilt.stream, &rebuilt.names);
+        Ok(rebuilt)
     }
 
     fn read_dir_raw(&mut self, dir_cluster: u32) -> FsVfsResult<(ExFatHandle, Vec<u8>)> {
@@ -600,16 +746,16 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         overwrite: bool,
     ) -> FsVfsResult<()> {
         self.ensure_writable()?;
-        if overwrite {
-            return Err(FsVfsError::Unsupported(
-                "In-place file replacement is not yet implemented on exFAT",
-            ));
-        }
         self.ensure_write_resources()?;
         let norm_path = normalize_path(path)?;
         let (parent_path, name) = split_parent_and_name(&norm_path)?;
 
         if self.write.guard.is_batch_active() {
+            if overwrite {
+                return Err(FsVfsError::Unsupported(
+                    "In-place overwrite is not supported during batch mode on exFAT",
+                ));
+            }
             self.ensure_batch_parent(&parent_path)?;
             let name_lower = name.to_ascii_lowercase();
             if self
@@ -655,7 +801,7 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             return Ok(());
         }
 
-        // Interactive write_file (non-overwrite)
+        // Interactive write_file (supports safe overwrite/replace)
         let (parent_is_dir, parent_cluster, _) = {
             let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
             resolver.resolve_entry_info(&parent_path)?
@@ -663,26 +809,37 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
-        {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            if resolver
-                .read_dir(&parent_path)?
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&name))
-            {
+
+        let (mut parent_handle, mut parent_buf) = self.read_dir_raw(parent_cluster)?;
+        let existing = Self::find_entry_span_in_raw(&parent_buf, &name)?;
+        if let Some((_, _, ref old_entry)) = existing {
+            if !overwrite {
                 return Err(FsVfsError::AlreadyExists);
             }
+            if old_entry.is_dir() {
+                return Err(FsVfsError::IsADirectory);
+            }
         }
-        let (mut parent_handle, mut parent_buf) = self.read_dir_raw(parent_cluster)?;
+
+        // Allocate and stream new data BEFORE touching the old entry so source errors / OutOfSpace
+        // leave the existing file intact.
         let handle = if size == 0 {
             None
         } else {
             let need = size.div_ceil(self.meta.unit_size());
             Some(self.allocate_clusters(need)?)
         };
+        if let Some(ref h) = handle
+            && let Err(e) =
+                write_stream_to_run_list(&mut self.io, &self.meta, source, &h.cluster_chain, size)
+        {
+            let _ = self.free_cluster_chain(h.cluster_id, size, h.cluster_chain.is_contiguous());
+            return Err(FsVfsError::IO(e));
+        }
+
         let res = (|| -> FsVfsResult<()> {
-            if let Some(ref h) = handle {
-                write_stream_to_run_list(&mut self.io, &self.meta, source, &h.cluster_chain, size)?;
+            if let Some((start_slot, end_slot, _)) = &existing {
+                Self::mark_span_deleted(&mut parent_buf, *start_slot, *end_slot);
             }
             let upcase = self.write.upcase.as_ref().unwrap();
             let entry = match handle {
@@ -694,6 +851,13 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             };
             entry.to_raw_buffer(&mut parent_buf);
             self.write_dir_raw(&mut parent_handle, &mut parent_buf)?;
+            if let Some((_, _, old_entry)) = existing {
+                self.free_cluster_chain(
+                    old_entry.first_cluster(),
+                    old_entry.stream.data_length.get(),
+                    old_entry.stream.is_contiguous(),
+                )?;
+            }
             self.io.flush()?;
             Ok(())
         })();
@@ -704,16 +868,145 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         Ok(())
     }
 
-    fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
-        Err(FsVfsError::Unsupported(
-            "remove() is not yet implemented on exFAT",
-        ))
+    fn remove(&mut self, path: &str) -> FsVfsResult<()> {
+        self.ensure_writable()?;
+        if self.write.guard.is_batch_active() {
+            return Err(FsVfsError::InvalidState(
+                "remove() is not permitted while a batch is active",
+            ));
+        }
+        self.ensure_write_resources()?;
+        let norm_path = normalize_path(path)?;
+        let (parent_path, name) = split_parent_and_name(&norm_path)?;
+
+        let (parent_is_dir, parent_cluster, _) = {
+            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
+            resolver.resolve_entry_info(&parent_path)?
+        };
+        if !parent_is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+
+        let (mut parent_handle, mut parent_buf) = self.read_dir_raw(parent_cluster)?;
+        let Some((start_slot, end_slot, entry)) = Self::find_entry_span_in_raw(&parent_buf, &name)?
+        else {
+            return Err(FsVfsError::NotFound);
+        };
+
+        if entry.is_dir() {
+            let children = {
+                let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
+                resolver.read_dir(&norm_path)?
+            };
+            if !children.is_empty() {
+                return Err(FsVfsError::DirectoryNotEmpty);
+            }
+        }
+
+        let res = (|| -> FsVfsResult<()> {
+            Self::mark_span_deleted(&mut parent_buf, start_slot, end_slot);
+            self.write_dir_raw(&mut parent_handle, &mut parent_buf)?;
+            self.free_cluster_chain(
+                entry.first_cluster(),
+                entry.stream.data_length.get(),
+                entry.stream.is_contiguous(),
+            )?;
+            self.io.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            self.write.guard.poison();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
-        Err(FsVfsError::Unsupported(
-            "rename() is not yet implemented on exFAT",
-        ))
+    fn rename(&mut self, from: &str, to: &str) -> FsVfsResult<()> {
+        self.ensure_writable()?;
+        if self.write.guard.is_batch_active() {
+            return Err(FsVfsError::InvalidState(
+                "rename() is not permitted while a batch is active",
+            ));
+        }
+        self.ensure_write_resources()?;
+        let from_norm = normalize_path(from)?;
+        let to_norm = normalize_path(to)?;
+        let (from_parent, from_name) = split_parent_and_name(&from_norm)?;
+        let (to_parent, to_name) = split_parent_and_name(&to_norm)?;
+
+        let (src_parent_is_dir, src_parent_cluster, _) = {
+            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
+            resolver.resolve_entry_info(&from_parent)?
+        };
+        if !src_parent_is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+        let (mut src_handle, mut src_buf) = self.read_dir_raw(src_parent_cluster)?;
+        let Some((src_start, src_end, entry)) = Self::find_entry_span_in_raw(&src_buf, &from_name)?
+        else {
+            return Err(FsVfsError::NotFound);
+        };
+
+        if entry.is_dir() && is_ancestor_or_same_dir(&from_norm, &to_norm) && from_norm != to_norm {
+            return Err(FsVfsError::InvalidPath(
+                "Cannot move a directory into itself or a descendant",
+            ));
+        }
+
+        let same_parent = from_parent.eq_ignore_ascii_case(&to_parent);
+        if same_parent {
+            if from_name == to_name {
+                return Ok(());
+            }
+            if !from_name.eq_ignore_ascii_case(&to_name)
+                && Self::find_entry_span_in_raw(&src_buf, &to_name)?.is_some()
+            {
+                return Err(FsVfsError::AlreadyExists);
+            }
+            let upcase = self.write.upcase.as_ref().unwrap();
+            let rebuilt = Self::rebuild_entry_with_name(&entry, &to_name, upcase)?;
+            let res = (|| -> FsVfsResult<()> {
+                Self::mark_span_deleted(&mut src_buf, src_start, src_end);
+                rebuilt.to_raw_buffer(&mut src_buf);
+                self.write_dir_raw(&mut src_handle, &mut src_buf)?;
+                self.io.flush()?;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                self.write.guard.poison();
+                return Err(e);
+            }
+            return Ok(());
+        }
+
+        // Cross-directory rename (exFAT directories have no '.' / '..' entries)
+        let (dst_parent_is_dir, dst_parent_cluster, _) = {
+            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
+            resolver.resolve_entry_info(&to_parent)?
+        };
+        if !dst_parent_is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+        let (mut dst_handle, mut dst_buf) = self.read_dir_raw(dst_parent_cluster)?;
+        if Self::find_entry_span_in_raw(&dst_buf, &to_name)?.is_some() {
+            return Err(FsVfsError::AlreadyExists);
+        }
+
+        let upcase = self.write.upcase.as_ref().unwrap();
+        let rebuilt = Self::rebuild_entry_with_name(&entry, &to_name, upcase)?;
+        let res = (|| -> FsVfsResult<()> {
+            rebuilt.to_raw_buffer(&mut dst_buf);
+            self.write_dir_raw(&mut dst_handle, &mut dst_buf)?;
+            Self::mark_span_deleted(&mut src_buf, src_start, src_end);
+            self.write_dir_raw(&mut src_handle, &mut src_buf)?;
+            self.io.flush()?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            self.write.guard.poison();
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn sync(&mut self) -> FsVfsResult<()> {
@@ -891,9 +1184,52 @@ mod tests {
             let readme = entries.iter().find(|e| e.name == "readme.txt").unwrap();
             assert_eq!(readme.stat.size, Some(11));
             assert_eq!(vfs.read_file("/extra/note.txt").unwrap(), b"interactive");
+
+            // Safe overwrite/replace
+            let mut replacement = SliceRimIO::new(b"updated exfat content");
+            vfs.write_file(
+                "/readme.txt",
+                &mut replacement,
+                21,
+                &FileAttributes::new_file(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                vfs.read_file("/readme.txt").unwrap(),
+                b"updated exfat content"
+            );
+
+            // Case-only rename in same directory
+            vfs.rename("/readme.txt", "/README.TXT").unwrap();
+            let root_names = vfs.read_dir("/").unwrap();
+            assert!(root_names.iter().any(|n| n == "README.TXT"));
+
+            // Cross-directory rename (file & directory)
+            vfs.rename("/extra/note.txt", "/docs/moved.txt").unwrap();
+            assert_eq!(vfs.read_file("/docs/moved.txt").unwrap(), b"interactive");
+            assert!(matches!(
+                vfs.stat("/extra/note.txt"),
+                Err(FsVfsError::NotFound)
+            ));
+
+            // Non-empty directory remove must fail with NotEmpty
+            assert!(matches!(
+                vfs.remove("/docs"),
+                Err(FsVfsError::DirectoryNotEmpty)
+            ));
+
+            // Remove empty directory and file
+            vfs.remove("/extra").unwrap();
+            assert!(matches!(vfs.stat("/extra"), Err(FsVfsError::NotFound)));
+            vfs.remove("/docs/moved.txt").unwrap();
+            assert!(matches!(
+                vfs.stat("/docs/moved.txt"),
+                Err(FsVfsError::NotFound)
+            ));
         }
 
-        // Strictly read-only integrity check
+        // Strictly read-only integrity check after all mutations (bitmap + FAT + dir checksums)
         let driver = ExFatFsDriver::new();
         let rep = driver.check(&mut SliceRimIO::new(&buf), None).unwrap();
         assert!(!rep.has_error(), "exFAT check failed: {rep:?}");

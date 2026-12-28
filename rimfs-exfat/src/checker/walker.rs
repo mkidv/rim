@@ -190,12 +190,12 @@ impl<'a, IO: RimRead + ?Sized> ExFatWalker<'a, IO> {
                         return Ok(());
                     }
                     _ => {
-                        if type_byte & 0x80 == 0 {
-                            // deleted
-                            lfn_stack.clear();
-                            raw_primary = None;
-                            raw_stream = None;
+                        if let (Some(p), Some(s)) = (raw_primary.take(), raw_stream.take())
+                            && let Ok(e) = ExFatEntries::from_raw(&lfn_stack, &p, &s)
+                        {
+                            entries.push(e);
                         }
+                        lfn_stack.clear();
                     }
                 }
             }
