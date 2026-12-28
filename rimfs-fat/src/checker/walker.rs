@@ -18,14 +18,14 @@ use super::{Finding, FsCheckerResult, VerifyReport};
 use crate::types::{FatEntries, FatEntry};
 use zerocopy::FromBytes;
 
-pub struct FatWalker<'a, IO: RimIO + ?Sized> {
+pub struct FatWalker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a FatMeta,
     /// Memory-efficient reachability tracker (1 bit per cluster instead of 1 byte)
     pub tracker: ReachabilityTracker,
 }
 
-impl<'a, IO: RimIO + ?Sized> FatWalker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FatWalker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a FatMeta) -> Self {
         // Track clusters from FAT_FIRST_CLUSTER (2) up to cluster_count
         let count = meta.cluster_count as usize;
@@ -252,7 +252,7 @@ impl<'a, IO: RimIO + ?Sized> FatWalker<'a, IO> {
         // Linear scan of FAT to find used but not reachable
         let mut driver = FatDriver::new(self.meta);
         for c in start..=end {
-            let e = driver.read_entry(self.io, c)?;
+            let e = driver.read_entry_ro(self.io, c)?;
             let used = e != 0 && e != FAT_BAD_CLUSTER; // 0=Free
 
             let reach = self.tracker.is_marked(c);

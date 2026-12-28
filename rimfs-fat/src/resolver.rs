@@ -118,7 +118,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for FatResolver<'a, IO> {
     }
 }
 
-fn read_dir_entries<IO: RimRead + ?Sized>(
+pub(crate) fn read_dir_entries<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     start_cluster: u32,

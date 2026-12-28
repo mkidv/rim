@@ -12,7 +12,7 @@ use crate::core::{errors::*, fat::*};
 use crate::meta::FatMeta;
 use rimio::prelude::*;
 
-pub fn fat_sample<IO: RimIO + ?Sized>(
+pub fn fat_sample<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     sample: u32,
@@ -33,7 +33,7 @@ pub fn fat_sample<IO: RimIO + ?Sized>(
     let mut driver = FatDriver::new(meta);
     let mut c = start;
     while c <= end {
-        if let Err(e) = driver.read_entry(io, c) {
+        if let Err(e) = driver.read_entry_ro(io, c) {
             bad += 1;
             rep.push(Finding::warn(
                 "FAT.SAMPLE",
@@ -52,7 +52,7 @@ pub fn fat_sample<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-pub fn compare_fat_copies<IO: RimIO + ?Sized>(
+pub fn compare_fat_copies<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     sample: u32,
@@ -75,10 +75,10 @@ pub fn compare_fat_copies<IO: RimIO + ?Sized>(
     let mut c = start;
     while c <= end {
         let val0 = driver0
-            .read_entry_from_table(io, 0, c)
+            .read_entry_ro_from_table(io, 0, c)
             .map_err(FsCheckerError::IO)?;
         let val1 = driver1
-            .read_entry_from_table(io, 1, c)
+            .read_entry_ro_from_table(io, 1, c)
             .map_err(FsCheckerError::IO)?;
 
         if val0 != val1 {
@@ -101,7 +101,7 @@ pub fn compare_fat_copies<IO: RimIO + ?Sized>(
     }
     Ok(())
 }
-pub fn deep_walk<IO: RimIO + ?Sized>(io: &mut IO, meta: &FatMeta) -> FsCheckerResult<()> {
+pub fn deep_walk<IO: RimRead + ?Sized>(io: &mut IO, meta: &FatMeta) -> FsCheckerResult<()> {
     let first = meta.first_data_unit();
     let last = meta.last_data_unit();
 
@@ -141,7 +141,7 @@ pub fn deep_walk<IO: RimIO + ?Sized>(io: &mut IO, meta: &FatMeta) -> FsCheckerRe
 
             mark(&mut visited, first, cur);
 
-            let next = view.read_entry(io, cur)?;
+            let next = view.read_entry_ro(io, cur)?;
             len += 1;
 
             if len > meta.cluster_count as usize {

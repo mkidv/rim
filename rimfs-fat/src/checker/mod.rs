@@ -57,17 +57,17 @@ impl VerifierOptionsLike for FatCheckerOptions {
     }
 }
 
-pub struct FatChecker<'a, IO: RimIO + ?Sized> {
+pub struct FatChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a FatMeta,
 }
-impl<'a, IO: RimIO + ?Sized> FatChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FatChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a FatMeta) -> Self {
         Self { io, meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for FatChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for FatChecker<'a, IO> {
     type Options = FatCheckerOptions;
 
     fn check_boot(&mut self, opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {
@@ -107,7 +107,7 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for FatChecker<'a, IO> {
         rep.push(Finding::info("ROOT.IO", "Root cluster readable"));
 
         if self.meta.root_entry_count == 0
-            && FatDriver::new(self.meta).read_entry(self.io, self.meta.root_unit())? == 0
+            && FatDriver::new(self.meta).read_entry_ro(self.io, self.meta.root_unit())? == 0
         {
             rep.push(Finding::err("ROOT.FAT", "FAT[root] == FREE (0)"));
         }

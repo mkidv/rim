@@ -16,7 +16,7 @@ pub use core::StdResolver;
 pub use core::utils::path_utils::*;
 pub use core::utils::volume::*;
 #[cfg(feature = "std")]
-pub use core::{StdInjector, StdOverwritePolicy};
+pub use core::{StdInjector, StdOverwritePolicy, StdVfs};
 
 #[cfg(feature = "fat")]
 pub use rimfs_fat as fat;
