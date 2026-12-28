@@ -4,7 +4,7 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] - 2026-12-28
 
 ### Added
 
@@ -19,6 +19,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
     *   Increase `Stored` write streaming buffer to 64 KiB (capped by file size).
 *   **ISO (`rimfs-iso`)**: Replace O(N²) linear file lookup in `stream_file_payloads` with an indexed `BTreeMap` lookup and reuse a single 64 KiB streaming buffer (capped by max file size) across payload writes.
 *   **TAR (`rimfs-tar`)**: Increase `write_file` streaming buffer from 4 KiB to 64 KiB (capped by file size) to reduce I/O syscall overhead on large files.
+*   **CI**: Upgrade GitHub Actions workflows to Node 24 and build both macOS release targets on a single runner.
+
+### Fixed
+
+*   **I/O (`rimio`)**: Preserve standard-library I/O error kinds and native OS error codes through the new `RimIOError::StdIo` variant, including full disks, exhausted quotas and filesystem permissions. Propagate native memory-map resize errors through the same conversion. The `no_std` API and existing out-of-bounds and unsupported-operation mappings are preserved. Downstream exhaustive matches with the `std` feature must account for the new variant.
 
 ## [0.10.1] - 2026-09-13
 
