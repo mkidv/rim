@@ -33,6 +33,51 @@ pub use types::{
     AbortOutcome, DirEntry, MutationState, ProbeMatch, VfsCapabilities, VfsMutationGuard, VfsStat,
 };
 
+/// Lightweight zero-copy bridge exposing any `&mut dyn FsVfs` as an [`crate::resolver::FsTreeResolver`]
+/// during the transition period so existing streaming injectors can import directly from any VFS.
+pub struct VfsAsResolver<'a>(pub &'a mut dyn FsVfs);
+
+impl crate::resolver::FsTreeResolver for VfsAsResolver<'_> {
+    fn read_attributes(&mut self, path: &str) -> crate::errors::FsResolverResult<FileAttributes> {
+        self.0.stat(path).map(|s| s.attr).map_err(|e| match e {
+            FsVfsError::NotFound => crate::errors::FsResolverError::NotFound,
+            FsVfsError::IO(io) => crate::errors::FsResolverError::IO(io),
+            FsVfsError::Unsupported(_) => crate::errors::FsResolverError::Unsupported,
+            _ => crate::errors::FsResolverError::Invalid(e.msg()),
+        })
+    }
+
+    fn read_dir(&mut self, path: &str) -> crate::errors::FsResolverResult<Vec<String>> {
+        self.0.read_dir(path).map_err(|e| match e {
+            FsVfsError::NotFound => crate::errors::FsResolverError::NotFound,
+            FsVfsError::IO(io) => crate::errors::FsResolverError::IO(io),
+            FsVfsError::Unsupported(_) => crate::errors::FsResolverError::Unsupported,
+            _ => crate::errors::FsResolverError::Invalid(e.msg()),
+        })
+    }
+
+    fn open_file<'b>(
+        &'b mut self,
+        path: &str,
+    ) -> crate::errors::FsResolverResult<Box<dyn RimRead + 'b>> {
+        self.0.open_file(path).map_err(|e| match e {
+            FsVfsError::NotFound => crate::errors::FsResolverError::NotFound,
+            FsVfsError::IO(io) => crate::errors::FsResolverError::IO(io),
+            FsVfsError::Unsupported(_) => crate::errors::FsResolverError::Unsupported,
+            _ => crate::errors::FsResolverError::Invalid(e.msg()),
+        })
+    }
+
+    fn read_link(&mut self, path: &str) -> crate::errors::FsResolverResult<String> {
+        self.0.read_link(path).map_err(|e| match e {
+            FsVfsError::NotFound => crate::errors::FsResolverError::NotFound,
+            FsVfsError::IO(io) => crate::errors::FsResolverError::IO(io),
+            FsVfsError::Unsupported(_) => crate::errors::FsResolverError::Unsupported,
+            _ => crate::errors::FsResolverError::Invalid(e.msg()),
+        })
+    }
+}
+
 /// Unified read-only Virtual Filesystem contract (object-safe, `no_std + alloc`).
 pub trait FsVfs {
     /// Static identifier of this filesystem (e.g. `"FAT32"`, `"RimFAT"`, `"HOST"`).

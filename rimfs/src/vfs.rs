@@ -273,4 +273,100 @@ mod tests {
             .unwrap();
         assert_eq!(driver.identifier(), "TAR");
     }
+
+    #[test]
+    fn all_seven_engines_roundtrip_via_unified_vfs_mut_import_node() {
+        let reg = default_registry();
+
+        // FAT32 via open_mut
+        {
+            let meta = crate::fat::FatMeta::new_fat32(33 * 1024 * 1024, Some("F")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            crate::fat::FatFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                .format(false)
+                .unwrap();
+            let mut vfs = reg
+                .open_mut(Box::new(MemRimIO::new(&mut buf)), None)
+                .unwrap();
+            vfs.import_node(&mut sample_tree(), "/").unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+
+        // ExFAT via open_mut
+        {
+            let meta = crate::exfat::ExFatMeta::new(8 * 1024 * 1024, Some("E")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            crate::exfat::ExFatFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                .format(false)
+                .unwrap();
+            let mut vfs = reg
+                .open_mut(Box::new(MemRimIO::new(&mut buf)), None)
+                .unwrap();
+            vfs.import_node(&mut sample_tree(), "/").unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+
+        // EXT4 via open_mut
+        {
+            let meta = crate::ext::ExtMeta::new(4 * 1024 * 1024, Some("X")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            crate::ext::ExtFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                .format(false)
+                .unwrap();
+            let mut vfs = reg
+                .open_mut(Box::new(MemRimIO::new(&mut buf)), None)
+                .unwrap();
+            vfs.import_node(&mut sample_tree(), "/").unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+
+        // NTFS via open_mut
+        {
+            let meta = crate::ntfs::NtfsMeta::new(8 * 1024 * 1024, Some("N")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            crate::ntfs::NtfsFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                .format(false)
+                .unwrap();
+            let mut vfs = reg
+                .open_mut(Box::new(MemRimIO::new(&mut buf)), None)
+                .unwrap();
+            vfs.import_node(&mut sample_tree(), "/").unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+
+        // TAR / ZIP / ISO via new_mut (create-only batch mode)
+        {
+            let tar_meta = crate::tar::TarMeta::new(1024 * 1024, None).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            crate::tar::TarVfs::new_mut(MemRimIO::new(&mut buf), tar_meta)
+                .import_node(&mut sample_tree(), "/")
+                .unwrap();
+            let mut vfs = reg
+                .open_read(Box::new(SliceRimIO::new(&buf)), None)
+                .unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+        {
+            let zip_meta = crate::zip::ZipMeta::new(1024 * 1024, None).unwrap();
+            let mut buf = vec![0u8; 1024 * 1024];
+            crate::zip::ZipVfs::new_mut(MemRimIO::new(&mut buf), zip_meta)
+                .import_node(&mut sample_tree(), "/")
+                .unwrap();
+            let mut vfs = reg
+                .open_read(Box::new(SliceRimIO::new(&buf)), None)
+                .unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+        {
+            let iso_meta = crate::iso::IsoMeta::new(2 * 1024 * 1024, Some("I")).unwrap();
+            let mut buf = vec![0u8; 2 * 1024 * 1024];
+            crate::iso::IsoVfs::new_mut(MemRimIO::new(&mut buf), iso_meta)
+                .import_node(&mut sample_tree(), "/")
+                .unwrap();
+            let mut vfs = reg
+                .open_read(Box::new(SliceRimIO::new(&buf)), None)
+                .unwrap();
+            assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+        }
+    }
 }

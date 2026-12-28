@@ -166,6 +166,23 @@ impl From<FsCheckerError> for FsVfsError {
     }
 }
 
+impl From<crate::errors::FsInjectorError> for FsVfsError {
+    fn from(e: crate::errors::FsInjectorError) -> Self {
+        use crate::errors::{FsAllocatorError, FsInjectorError};
+        match e {
+            FsInjectorError::IO(io) => FsVfsError::IO(io),
+            FsInjectorError::Allocator(FsAllocatorError::OutOfBlocks) => FsVfsError::OutOfSpace,
+            FsInjectorError::Allocator(FsAllocatorError::IO(io)) => FsVfsError::IO(io),
+            FsInjectorError::Allocator(a) => FsVfsError::Corrupted(a.msg()),
+            FsInjectorError::Resolver(r) => FsVfsError::from(r),
+            FsInjectorError::Unsupported(msg) => FsVfsError::Unsupported(msg),
+            FsInjectorError::Invalid(msg) => FsVfsError::InvalidPath(msg),
+            FsInjectorError::Other(msg) => FsVfsError::Corrupted(msg),
+            _ => FsVfsError::Corrupted(e.msg()),
+        }
+    }
+}
+
 impl From<FsError> for FsVfsError {
     fn from(e: FsError) -> Self {
         match e {

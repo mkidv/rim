@@ -53,6 +53,23 @@ impl<'a, IO: RimRead + ?Sized> ExFatResolver<'a, IO> {
         let entry = self.resolve_entry(path)?;
         Ok((entry.is_dir(), entry.first_cluster(), entry.size()))
     }
+
+    pub(crate) fn read_dir_entries_raw(
+        &mut self,
+        path: &str,
+    ) -> FsResolverResult<Vec<ExFatEntries>> {
+        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
+        crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
+
+        let (is_contiguous, data_len) = self
+            .dir_streams
+            .iter()
+            .find(|(c, _, _)| *c == cluster)
+            .map(|(_, contig, len)| (*contig, *len))
+            .unwrap_or((false, 0));
+
+        read_dir_entries(self.io, self.meta, cluster, is_contiguous, data_len)
+    }
 }
 
 use crate::core::resolver::walker::WalkerDataSource;

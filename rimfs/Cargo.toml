@@ -47,3 +47,7 @@ workspace = true
 [[bench]]
 name = "all_engines_compare_bench"
 harness = false
+
+[[bench]]
+name = "vfs_all_engines_bench"
+harness = false

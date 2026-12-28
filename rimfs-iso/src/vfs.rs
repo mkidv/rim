@@ -11,23 +11,47 @@ use std::{boxed::Box, string::String, vec::Vec};
 use rimio::{RimIO, RimIOError, RimRead};
 
 use crate::core::checker::VerifyReport;
+use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::FsTreeResolver;
+use crate::core::resolver::attr::FileAttributes;
+use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
-    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsStat,
+    AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
+    VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
 };
+use crate::injector::IsoInjector;
 use crate::meta::IsoMeta;
 use crate::resolver::IsoResolver;
 use crate::types::{ISO_SECTOR_SIZE, ISO_STANDARD_ID, VD_PRIMARY};
 
-/// Unified generic ISO 9660 / Joliet / Rock Ridge VFS structure (read-only).
+/// Unified generic ISO 9660 / Joliet / Rock Ridge VFS structure.
+///
+/// - `IsoVfs::open(io)` / `IsoVfs::new(io, meta)`: read-only image navigation (`can_read = true`).
+/// - `IsoVfs::new_mut(io, meta)`: global-layout batch mastering (`can_write = true, can_batch = true`).
 pub struct IsoVfs<IO> {
     io: IO,
     meta: IsoMeta,
+    create_mode: bool,
+    guard: VfsMutationGuard,
 }
 
 impl<IO> IsoVfs<IO> {
     pub fn new(io: IO, meta: IsoMeta) -> Self {
-        Self { io, meta }
+        Self {
+            io,
+            meta,
+            create_mode: false,
+            guard: VfsMutationGuard::new(),
+        }
+    }
+
+    pub fn new_mut(io: IO, meta: IsoMeta) -> Self {
+        Self {
+            io,
+            meta,
+            create_mode: true,
+            guard: VfsMutationGuard::new(),
+        }
     }
 
     #[inline]
@@ -45,7 +69,6 @@ impl<IO: RimRead> IsoVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
         let len = io.total_size().unwrap_or(0);
         let meta = IsoMeta::new(len, None)?;
-        // Validate PVD and tree eagerly on open
         let _ = IsoResolver::try_new(&mut io, &meta)?;
         Ok(Self::new(io, meta))
     }
@@ -57,10 +80,26 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
     }
 
     fn capabilities(&self) -> VfsCapabilities {
-        VfsCapabilities::read_only(false, true)
+        if self.create_mode {
+            VfsCapabilities {
+                can_read: false,
+                can_write: true,
+                can_delete: false,
+                can_rename: false,
+                can_replace: false,
+                can_batch: true,
+                case_sensitive: false,
+                supports_symlinks: true,
+            }
+        } else {
+            VfsCapabilities::read_only(false, true)
+        }
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+        }
         let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
         let attr = resolver.read_attributes(path)?;
         if attr.is_dir() {
@@ -76,11 +115,17 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+        }
         let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
         Ok(resolver.read_dir(path)?)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+        }
         let bytes = {
             let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
             let attr = resolver.read_attributes(path)?;
@@ -93,8 +138,106 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+        }
         let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
         Ok(resolver.read_link(path)?)
+    }
+}
+
+impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
+    fn mutation_state(&self) -> MutationState {
+        self.guard.state()
+    }
+
+    fn create_dir(&mut self, _path: &str, _attr: &FileAttributes) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ISO 9660 mastering requires global layout; use import_tree/import_node",
+        ))
+    }
+
+    fn write_file(
+        &mut self,
+        _path: &str,
+        _source: &mut dyn RimRead,
+        _size: u64,
+        _attr: &FileAttributes,
+        _overwrite: bool,
+    ) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ISO 9660 mastering requires global layout; use import_tree/import_node",
+        ))
+    }
+
+    fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ISO 9660 does not support in-place removal",
+        ))
+    }
+
+    fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ISO 9660 does not support in-place rename",
+        ))
+    }
+
+    fn sync(&mut self) -> FsVfsResult<()> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        self.io.flush().map_err(FsVfsError::IO)
+    }
+
+    fn begin_batch(&mut self) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "Use import_tree/import_node for ISO 9660 mastering",
+        ))
+    }
+
+    fn commit_batch(&mut self) -> FsVfsResult<()> {
+        Err(FsVfsError::InvalidState("No active batch to commit"))
+    }
+
+    fn abort_batch(&mut self) -> FsVfsResult<AbortOutcome> {
+        Err(FsVfsError::InvalidState("No active batch to abort"))
+    }
+
+    fn import_tree(
+        &mut self,
+        src: &mut dyn FsVfs,
+        src_path: &str,
+        _dst_path: &str,
+    ) -> FsVfsResult<FsNodeCounts> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        let mut bridge = VfsAsResolver(src);
+        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
+        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+            Ok(counts) => Ok(counts),
+            Err(e) => {
+                self.guard.poison();
+                Err(FsVfsError::from(e))
+            }
+        }
+    }
+
+    fn import_node(&mut self, node: &mut FsNode<'_>, _dst_path: &str) -> FsVfsResult<FsNodeCounts> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
+        match injector.inject_tree(node) {
+            Ok(()) => Ok(FsNodeCounts::default()),
+            Err(e) => {
+                self.guard.poison();
+                Err(FsVfsError::from(e))
+            }
+        }
     }
 }
 
@@ -114,7 +257,6 @@ impl FsDriver for IsoFsDriver {
     }
 
     fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        // Primary Volume Descriptor sits at sector 16 (byte offset 32768).
         let pvd_offset = 16u64 * ISO_SECTOR_SIZE as u64;
         let mut header = [0u8; 7];
         match io.read_at(pvd_offset, &mut header) {
@@ -147,7 +289,7 @@ impl FsDriver for IsoFsDriver {
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 is a read-only mastering format; interactive mutations are unsupported",
+            "ISO 9660 is a read-only mastering format; use IsoVfs::new_mut for creation",
         ))
     }
 

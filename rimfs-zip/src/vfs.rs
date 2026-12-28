@@ -12,22 +12,46 @@ use rimio::{RimIO, RimIOError, RimRead};
 
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
+use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::FsTreeResolver;
+use crate::core::resolver::attr::FileAttributes;
+use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
-    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsStat,
+    AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
+    VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
 };
+use crate::injector::ZipInjector;
 use crate::meta::ZipMeta;
 use crate::resolver::ZipResolver;
 
-/// Unified generic ZIP archive VFS structure (read-only).
+/// Unified generic ZIP archive VFS structure.
+///
+/// - `ZipVfs::open(io)` / `ZipVfs::new(io, meta)`: read-only archive navigation (`can_read = true`).
+/// - `ZipVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
 pub struct ZipVfs<IO> {
     io: IO,
     meta: ZipMeta,
+    create_mode: bool,
+    guard: VfsMutationGuard,
 }
 
 impl<IO> ZipVfs<IO> {
     pub fn new(io: IO, meta: ZipMeta) -> Self {
-        Self { io, meta }
+        Self {
+            io,
+            meta,
+            create_mode: false,
+            guard: VfsMutationGuard::new(),
+        }
+    }
+
+    pub fn new_mut(io: IO, meta: ZipMeta) -> Self {
+        Self {
+            io,
+            meta,
+            create_mode: true,
+            guard: VfsMutationGuard::new(),
+        }
     }
 
     #[inline]
@@ -54,10 +78,26 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
     }
 
     fn capabilities(&self) -> VfsCapabilities {
-        VfsCapabilities::read_only(true, true)
+        if self.create_mode {
+            VfsCapabilities {
+                can_read: false,
+                can_write: true,
+                can_delete: false,
+                can_rename: false,
+                can_replace: false,
+                can_batch: true,
+                case_sensitive: true,
+                supports_symlinks: true,
+            }
+        } else {
+            VfsCapabilities::read_only(true, true)
+        }
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+        }
         let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
         let attr = resolver.read_attributes(path)?;
         if attr.is_dir() {
@@ -73,11 +113,17 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+        }
         let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
         Ok(resolver.read_dir(path)?)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+        }
         let bytes = {
             let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
             let attr = resolver.read_attributes(path)?;
@@ -90,8 +136,106 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
+        if self.create_mode {
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+        }
         let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
         Ok(resolver.read_link(path)?)
+    }
+}
+
+impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
+    fn mutation_state(&self) -> MutationState {
+        self.guard.state()
+    }
+
+    fn create_dir(&mut self, _path: &str, _attr: &FileAttributes) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ZIP archives are sequential write-once; use import_tree/import_node",
+        ))
+    }
+
+    fn write_file(
+        &mut self,
+        _path: &str,
+        _source: &mut dyn RimRead,
+        _size: u64,
+        _attr: &FileAttributes,
+        _overwrite: bool,
+    ) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ZIP archives are sequential write-once; use import_tree/import_node",
+        ))
+    }
+
+    fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ZIP archives do not support in-place removal",
+        ))
+    }
+
+    fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "ZIP archives do not support in-place rename",
+        ))
+    }
+
+    fn sync(&mut self) -> FsVfsResult<()> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        self.io.flush().map_err(FsVfsError::IO)
+    }
+
+    fn begin_batch(&mut self) -> FsVfsResult<()> {
+        Err(FsVfsError::Unsupported(
+            "Use import_tree/import_node for sequential ZIP creation",
+        ))
+    }
+
+    fn commit_batch(&mut self) -> FsVfsResult<()> {
+        Err(FsVfsError::InvalidState("No active batch to commit"))
+    }
+
+    fn abort_batch(&mut self) -> FsVfsResult<AbortOutcome> {
+        Err(FsVfsError::InvalidState("No active batch to abort"))
+    }
+
+    fn import_tree(
+        &mut self,
+        src: &mut dyn FsVfs,
+        src_path: &str,
+        _dst_path: &str,
+    ) -> FsVfsResult<FsNodeCounts> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        let mut bridge = VfsAsResolver(src);
+        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
+        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+            Ok(counts) => Ok(counts),
+            Err(e) => {
+                self.guard.poison();
+                Err(FsVfsError::from(e))
+            }
+        }
+    }
+
+    fn import_node(&mut self, node: &mut FsNode<'_>, _dst_path: &str) -> FsVfsResult<FsNodeCounts> {
+        if !self.create_mode {
+            return Err(FsVfsError::ReadOnly);
+        }
+        self.guard.ensure_not_poisoned()?;
+        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
+        match injector.inject_tree(node) {
+            Ok(()) => Ok(FsNodeCounts::default()),
+            Err(e) => {
+                self.guard.poison();
+                Err(FsVfsError::from(e))
+            }
+        }
     }
 }
 
@@ -117,7 +261,6 @@ impl FsDriver for ZipFsDriver {
             Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
             Err(e) => return Err(FsVfsError::IO(e)),
         }
-        // Standard ZIP archives start with PK\x03\x04 (local header), PK\x05\x06 (empty EOCD), or PK\x07\x08.
         let has_pk_sig = &sig == b"PK\x03\x04" || &sig == b"PK\x05\x06" || &sig == b"PK\x07\x08";
         match ZipMeta::from_io(io) {
             Ok(_) => Ok(ProbeMatch::Matched),
@@ -154,7 +297,7 @@ impl FsDriver for ZipFsDriver {
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives are sequential write-once; interactive mutations are unsupported",
+            "ZIP archives are sequential write-once; use ZipVfs::new_mut for creation",
         ))
     }
 
