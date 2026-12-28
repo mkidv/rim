@@ -157,7 +157,7 @@ fn test_ntfs_upcase_record_10_regression() {
     NtfsFormatter::new(&mut io, &meta).format(true).unwrap();
 
     // 1. Read MFT record 10 ($UpCase)
-    let mut resolver = crate::resolver::NtfsResolver::new(&mut io, &meta);
+    let mut resolver = crate::vfs::read_ops::NtfsResolver::new(&mut io, &meta);
     let rec = resolver
         .read_mft_record(MFT_RECORD_UPCASE)
         .expect("$UpCase record readable");
@@ -266,7 +266,7 @@ fn test_ntfs_multi_block_index_vcns() {
     assert!(report.findings.iter().any(|f| f.code == "IDX.CROSSREF"));
 
     // Inspect MFT record 5 ($Root) and verify child VCNs are cluster VCNs (multiples of 8)
-    let mut resolver = crate::resolver::NtfsResolver::new(&mut io, &meta);
+    let mut resolver = crate::vfs::read_ops::NtfsResolver::new(&mut io, &meta);
     let rec = resolver.read_mft_record(MFT_RECORD_ROOT).unwrap();
     let view = crate::view::mft_view::MftRecordView::new(&rec).unwrap();
     let root_attr = view
@@ -355,7 +355,7 @@ fn test_ntfs_index_geometry_4k_cluster() {
     let report = checker.check_all().unwrap();
     assert_no_errors(&report);
 
-    let mut resolver = crate::resolver::NtfsResolver::new(&mut io, &meta);
+    let mut resolver = crate::vfs::read_ops::NtfsResolver::new(&mut io, &meta);
     let rec = resolver.read_mft_record(MFT_RECORD_ROOT).unwrap();
     let view = crate::view::mft_view::MftRecordView::new(&rec).unwrap();
     let alloc_attr = view
@@ -383,7 +383,7 @@ fn test_ntfs_logfile_and_system_records_structure() {
 
     NtfsFormatter::new(&mut io, &meta).format(true).unwrap();
 
-    let mut resolver = crate::resolver::NtfsResolver::new(&mut io, &meta);
+    let mut resolver = crate::vfs::read_ops::NtfsResolver::new(&mut io, &meta);
 
     let rec0 = resolver.read_mft_record(0).unwrap();
     let view0 = crate::view::mft_view::MftRecordView::new(&rec0).unwrap();

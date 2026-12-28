@@ -16,7 +16,7 @@ impl<'a> FsFilesystem<'a> for Ext {
     type Formatter = ExtFormatter<'a, dyn RimIO + 'a>;
     type Injector = ExtInjector<'a, dyn RimIO + 'a>;
     type Checker = ExtChecker<'a, dyn RimIO + 'a>;
-    type Resolver = crate::resolver::ExtResolver<'a, dyn RimIO + 'a>;
+    type Vfs = crate::vfs::ExtVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         ExtFormatter::new(io, meta)
@@ -33,8 +33,8 @@ impl<'a> FsFilesystem<'a> for Ext {
         ExtChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        crate::resolver::ExtResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        crate::vfs::ExtVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

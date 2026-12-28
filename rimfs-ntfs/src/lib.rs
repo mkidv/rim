@@ -22,7 +22,6 @@ mod formatter;
 mod injector;
 mod meta;
 mod mft;
-mod resolver;
 #[cfg(test)]
 mod tests;
 pub mod types;
@@ -42,7 +41,6 @@ pub mod traits {
     pub use super::injector::NtfsInjector;
     pub use super::meta::NtfsMeta;
     pub use super::mft::{MftAllocator, MftHandle};
-    pub use super::resolver::NtfsResolver;
     pub use super::vfs::{NtfsFsDriver, NtfsVfs};
 }
 

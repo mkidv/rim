@@ -16,7 +16,7 @@ impl<'a> FsFilesystem<'a> for Fat {
     type Formatter = FatFormatter<'a, dyn RimIO + 'a>;
     type Injector = FatInjector<'a, dyn RimIO + 'a>;
     type Checker = FatChecker<'a, dyn RimIO + 'a>;
-    type Resolver = FatResolver<'a, dyn RimIO + 'a>;
+    type Vfs = crate::vfs::FatVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         FatFormatter::new(io, meta)
@@ -33,8 +33,8 @@ impl<'a> FsFilesystem<'a> for Fat {
         FatChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        FatResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        crate::vfs::FatVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

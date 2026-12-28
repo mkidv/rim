@@ -16,7 +16,8 @@ use crate::{
     filesystem::FsFilesystem,
     formatter::FsFormatter,
     injector::FsTreeInjector,
-    resolver::{FileAttributes, FsNode, FsTreeResolver},
+    resolver::{FileAttributes, FsNode},
+    vfs::{FsVfs, FsVfsError, FsVfsResult, VfsCapabilities, VfsStat},
 };
 use rimio::{RimIO, prelude::VecRimIO};
 
@@ -106,50 +107,47 @@ pub fn assert_has_warning(report: &VerifyReport, code: &str) {
     );
 }
 
-pub fn assert_exists<R: FsTreeResolver>(resolver: &mut R, paths: &[&str]) {
+pub fn assert_exists<V: FsVfs>(vfs: &mut V, paths: &[&str]) {
     for path in paths {
-        assert!(resolver.exists(path), "expected path to exist: {path}");
+        assert!(vfs.exists(path), "expected path to exist: {path}");
     }
 }
 
-pub fn assert_missing<R: FsTreeResolver>(resolver: &mut R, paths: &[&str]) {
+pub fn assert_missing<V: FsVfs>(vfs: &mut V, paths: &[&str]) {
     for path in paths {
-        assert!(
-            !resolver.exists(path),
-            "expected path to be missing: {path}"
-        );
+        assert!(!vfs.exists(path), "expected path to be missing: {path}");
     }
 }
 
-pub fn assert_dirs<R: FsTreeResolver>(resolver: &mut R, paths: &[&str]) {
+pub fn assert_dirs<V: FsVfs>(vfs: &mut V, paths: &[&str]) {
     for path in paths {
-        let attr = resolver
-            .read_attributes(path)
-            .unwrap_or_else(|err| panic!("failed to read attributes for {path}: {err:?}"));
-        assert!(attr.is_dir(), "expected directory: {path}");
+        let stat = vfs
+            .stat(path)
+            .unwrap_or_else(|err| panic!("failed to stat {path}: {err:?}"));
+        assert!(stat.is_dir(), "expected directory: {path}");
     }
 }
 
-pub fn assert_files<R: FsTreeResolver>(resolver: &mut R, files: &[ExpectedFile<'_>]) {
+pub fn assert_files<V: FsVfs>(vfs: &mut V, files: &[ExpectedFile<'_>]) {
     for file in files {
-        let bytes = resolver
+        let bytes = vfs
             .read_file(file.path)
             .unwrap_or_else(|err| panic!("failed to read file {}: {err:?}", file.path));
         assert_eq!(bytes, file.bytes, "unexpected file content: {}", file.path);
     }
 }
 
-pub fn assert_symlinks<R: FsTreeResolver>(resolver: &mut R, links: &[ExpectedLink<'_>]) {
+pub fn assert_symlinks<V: FsVfs>(vfs: &mut V, links: &[ExpectedLink<'_>]) {
     for link in links {
-        let target = resolver
+        let target = vfs
             .read_link(link.path)
             .unwrap_or_else(|err| panic!("failed to read link {}: {err:?}", link.path));
         assert_eq!(target, link.target, "unexpected link target: {}", link.path);
     }
 }
 
-pub fn assert_dir_entries<R: FsTreeResolver>(resolver: &mut R, path: &str, expected: &[&str]) {
-    let mut entries = resolver
+pub fn assert_dir_entries<V: FsVfs>(vfs: &mut V, path: &str, expected: &[&str]) {
+    let mut entries = vfs
         .read_dir(path)
         .unwrap_or_else(|err| panic!("failed to read directory {path}: {err:?}"));
     entries.sort();
@@ -430,15 +428,8 @@ pub fn compliance_tree<'a>(caps: &FsCapabilities) -> FsNode<'a> {
 /// Checks the exact-read contract through the stream exposed by a resolver.
 /// Reads backwards and across common sector/block boundaries to catch readers
 /// that accidentally depend on a cursor or expose allocation padding as data.
-fn assert_compliance_stream<R: FsTreeResolver>(
-    resolver: &mut R,
-    path: &str,
-    expected: &[u8],
-    boundary: usize,
-) {
-    let mut stream = resolver
-        .open_file(path)
-        .expect("open compliance file failed");
+fn assert_compliance_stream<V: FsVfs>(vfs: &mut V, path: &str, expected: &[u8], boundary: usize) {
+    let mut stream = vfs.open_file(path).expect("open compliance file failed");
     let size = expected.len() as u64;
     assert_eq!(
         stream.total_size().expect("stream size failed"),
@@ -481,7 +472,7 @@ fn assert_compliance_stream<R: FsTreeResolver>(
 }
 
 /// Validates that all items in the compliance tree were correctly injected and can be read back byte-for-byte.
-pub fn assert_compliance_readback<R: FsTreeResolver>(resolver: &mut R, caps: &FsCapabilities) {
+pub fn assert_compliance_readback<V: FsVfs>(resolver: &mut V, caps: &FsCapabilities) {
     assert!(resolver.exists("/"), "root '/' must exist");
 
     // 1. Empty file
@@ -641,10 +632,10 @@ where
 
     // Phase 3: Root invariant
     {
-        let mut res = FS::resolver(io, meta);
-        assert!(res.exists("/"), "root '/' must exist post-format");
+        let mut vfs = FS::vfs(io, meta);
+        assert!(vfs.exists("/"), "root '/' must exist post-format");
         if let Some(entries) = caps.formatted_root_entries {
-            assert_dir_entries(&mut res, "/", entries);
+            assert_dir_entries(&mut vfs, "/", entries);
         }
     }
 
@@ -663,10 +654,10 @@ where
         assert_no_errors(&rep);
     }
 
-    // Phase 6: Resolver readback verification
+    // Phase 6: VFS readback verification
     {
-        let mut res = FS::resolver(io, meta);
-        assert_compliance_readback(&mut res, &caps);
+        let mut vfs = FS::vfs(io, meta);
+        assert_compliance_readback(&mut vfs, &caps);
     }
     if caps.supports_nested_dirs {
         assert_contract_transfer::<FS, M, IO>(io, meta);
@@ -733,34 +724,33 @@ impl rimio::RimRead for ContractStream<'_> {
     }
 }
 
-impl FsTreeResolver for ContractSource {
-    fn read_attributes(&mut self, path: &str) -> crate::resolver::FsResolverResult<FileAttributes> {
+impl FsVfs for ContractSource {
+    fn identifier(&self) -> &'static str {
+        "ContractSource"
+    }
+    fn capabilities(&self) -> VfsCapabilities {
+        VfsCapabilities::read_only(true, false)
+    }
+    fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
         match path.trim_matches('/') {
-            "" | "transfer" => Ok(FileAttributes::new_dir()),
-            "transfer/data.bin" => Ok(FileAttributes::new_file()),
-            _ => Err(crate::resolver::FsResolverError::Invalid(
-                "unknown contract path",
-            )),
+            "" | "transfer" => Ok(VfsStat::new_dir(FileAttributes::new_dir())),
+            "transfer/data.bin" => Ok(VfsStat::new_file(8193, FileAttributes::new_file())),
+            _ => Err(FsVfsError::InvalidPath("unknown contract path")),
         }
     }
-    fn read_dir(&mut self, path: &str) -> crate::resolver::FsResolverResult<Vec<String>> {
+    fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         match path.trim_matches('/') {
             "" => Ok(vec!["transfer".to_string()]),
             "transfer" => Ok(vec!["data.bin".to_string()]),
-            _ => Err(crate::resolver::FsResolverError::Invalid(
-                "unknown contract directory",
-            )),
+            _ => Err(FsVfsError::InvalidPath("unknown contract directory")),
         }
     }
-    fn open_file<'b>(
-        &'b mut self,
-        path: &str,
-    ) -> crate::resolver::FsResolverResult<Box<dyn rimio::RimRead + 'b>> {
+    fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn rimio::RimRead + 'b>> {
         assert_eq!(path.trim_matches('/'), "transfer/data.bin");
         Ok(Box::new(ContractStream { source: self }))
     }
-    fn read_file(&mut self, _: &str) -> crate::resolver::FsResolverResult<Vec<u8>> {
-        panic!("resolver transfer must use open_file, not materialize payloads")
+    fn read_file(&mut self, _: &str) -> FsVfsResult<Vec<u8>> {
+        panic!("VFS transfer must use open_file, not materialize payloads")
     }
 }
 
@@ -787,7 +777,7 @@ where
         };
         {
             let mut injector = FS::injector(io, meta).unwrap();
-            let result = injector.inject_tree_from_resolver(&mut source, "/*");
+            let result = injector.inject_tree_from_vfs(&mut source, "/*");
             if fail {
                 assert!(
                     source.triggered.get(),
@@ -816,12 +806,12 @@ where
             }
         }
         if !fail {
-            let mut resolver = FS::resolver(io, meta);
-            assert_dir_entries(&mut resolver, "transfer", &["data.bin"]);
-            assert_dirs(&mut resolver, &["transfer"]);
+            let mut vfs = FS::vfs(io, meta);
+            assert_dir_entries(&mut vfs, "transfer", &["data.bin"]);
+            assert_dirs(&mut vfs, &["transfer"]);
             let expected = boundary_payload(8193);
-            assert_eq!(resolver.read_file("transfer/data.bin").unwrap(), expected);
-            drop(resolver);
+            assert_eq!(vfs.read_file("transfer/data.bin").unwrap(), expected);
+            drop(vfs);
             assert_no_errors(&FS::checker(io, meta).check_all().unwrap());
         }
         // No rollback or clean-checker guarantee is assumed after failed mutation.

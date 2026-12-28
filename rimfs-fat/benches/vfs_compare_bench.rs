@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! Head-to-head Criterion benchmark comparing `FatVfs` (read + batch write)
-//! against legacy `FatResolver` and `FatInjector`.
+//! Head-to-head Criterion benchmark comparing `FatVfs` (single-pass read + batch write)
+//! against N+1 `read_dir` + `stat` and `FatInjector`.
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use rimfs_core::resolver::{FileAttributes, FsNode, FsTreeResolver};
+use rimfs_core::resolver::{FileAttributes, FsNode};
 use rimfs_core::vfs::{FsVfs, FsVfsMut};
-use rimfs_fat::{
-    FatFormatter, FatInjector, FatMeta, FatResolver, FatVfs, FsFormatter, FsTreeInjector,
-};
+use rimfs_fat::{FatFormatter, FatInjector, FatMeta, FatVfs, FsFormatter, FsTreeInjector};
 use rimio::{MemRimIO, SliceRimIO};
 
 const SIZE_BYTES: u64 = 64 * 1024 * 1024;
@@ -197,14 +195,13 @@ fn bench_list_200_entries_with_stat(c: &mut Criterion) {
             .unwrap();
     }
 
-    group.bench_function("FatResolver/read_dir_plus_N_stats", |b| {
+    group.bench_function("FatVfs/read_dir_plus_N_stats", |b| {
         b.iter(|| {
-            let mut io = SliceRimIO::new(&disk);
-            let mut resolver = FatResolver::new(&mut io, &meta);
-            let names = resolver.read_dir("/many").unwrap();
+            let mut vfs = FatVfs::new(SliceRimIO::new(&disk), meta.clone());
+            let names = vfs.read_dir("/many").unwrap();
             let mut count = 0usize;
             for name in &names {
-                let _attr = resolver.read_attributes(&format!("/many/{name}")).unwrap();
+                let _stat = vfs.stat(&format!("/many/{name}")).unwrap();
                 count += 1;
             }
             count

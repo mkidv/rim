@@ -3,9 +3,10 @@
 use rimfs::core::checker::{FsChecker, VerifyReport};
 use rimfs::core::formatter::FsFormatter;
 use rimfs::core::injector::FsTreeInjector;
+use rimfs::core::resolver::FsNodeCounts;
 use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::resolver::node::FsNode;
-use rimfs::core::resolver::{FsNodeCounts, FsTreeResolver};
+use rimfs::core::vfs::FsVfs;
 use rimfs::{exfat, ext, fat, iso, ntfs, tar, zip};
 use rimio::{MemRimIO, RimRead};
 
@@ -246,55 +247,17 @@ fn build_image(engine: Engine, mut tree: FsNode<'static>) -> Image {
 }
 
 fn transfer_to_dest(source: &mut Image, dest_engine: Engine) -> Image {
-    match source.engine {
-        Engine::Fat => {
-            let meta = fat::FatMeta::from_io(&mut MemRimIO::new(&mut source.bytes)).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = fat::FatResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::ExFat => {
-            let meta = exfat::ExFatMeta::from_io(&mut MemRimIO::new(&mut source.bytes)).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = exfat::ExFatResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::Ext => {
-            let meta = ext::ExtMeta::from_io(&mut MemRimIO::new(&mut source.bytes)).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = ext::ExtResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::Ntfs => {
-            let meta = ntfs::NtfsMeta::from_io(&mut MemRimIO::new(&mut source.bytes)).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = ntfs::NtfsResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::Tar => {
-            let meta = tar::TarMeta::new(source.bytes.len() as u64, Some("SRC")).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = tar::TarResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::Zip => {
-            let meta = zip::ZipMeta::new(source.bytes.len() as u64, Some("SRC")).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = zip::ZipResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-        Engine::Iso => {
-            let meta = iso::IsoMeta::new(source.bytes.len() as u64, Some("SRC")).unwrap();
-            let mut src_io = MemRimIO::new(&mut source.bytes);
-            let mut resolver = iso::IsoResolver::new(&mut src_io, &meta);
-            inject_from_resolver(source.engine, &mut resolver, dest_engine).0
-        }
-    }
+    let source_engine = source.engine;
+    let mut out = None;
+    with_vfs(source, |vfs| {
+        out = Some(inject_from_vfs(source_engine, vfs, dest_engine).0);
+    });
+    out.unwrap()
 }
 
-fn inject_from_resolver(
+fn inject_from_vfs(
     source_engine: Engine,
-    resolver: &mut dyn FsTreeResolver,
+    src: &mut dyn FsVfs,
     dest_engine: Engine,
 ) -> (Image, FsNodeCounts) {
     let mut bytes = vec![0u8; image_size(dest_engine)];
@@ -307,7 +270,7 @@ fn inject_from_resolver(
                 .unwrap();
             fat::FatInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::ExFat => {
             let meta = exfat::ExFatMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -317,7 +280,7 @@ fn inject_from_resolver(
                 .unwrap();
             exfat::ExFatInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::Ext => {
             let meta = ext::ExtMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -327,7 +290,7 @@ fn inject_from_resolver(
                 .unwrap();
             ext::ExtInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::Ntfs => {
             let meta = ntfs::NtfsMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -337,7 +300,7 @@ fn inject_from_resolver(
                 .unwrap();
             ntfs::NtfsInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::Tar => {
             let meta = tar::TarMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -347,7 +310,7 @@ fn inject_from_resolver(
                 .unwrap();
             tar::TarInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::Zip => {
             let meta = zip::ZipMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -357,7 +320,7 @@ fn inject_from_resolver(
                 .unwrap();
             zip::ZipInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
         Engine::Iso => {
             let meta = iso::IsoMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -367,7 +330,7 @@ fn inject_from_resolver(
                 .unwrap();
             iso::IsoInjector::new(&mut io, &meta)
                 .unwrap()
-                .inject_tree_from_resolver(resolver, "/*")
+                .inject_tree_from_vfs(src, "/*")
         }
     }
     .unwrap_or_else(|err| {
@@ -385,22 +348,22 @@ fn inject_from_resolver(
 
 fn assert_destination(source_engine: Engine, image: &mut Image) {
     let dest_engine = image.engine;
-    with_resolver(image, |resolver| {
+    with_vfs(image, |vfs| {
         for dir in DIRS {
-            let attr = resolver.read_attributes(dir).unwrap_or_else(|err| {
+            let stat = vfs.stat(dir).unwrap_or_else(|err| {
                 let parent = dir.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("");
-                let entries = resolver.read_dir(parent).unwrap_or_default();
+                let entries = vfs.read_dir(parent).unwrap_or_default();
                 panic!(
                     "{source_engine:?}->{dest_engine:?}: missing directory {dir}: {err:?}; parent entries: {entries:?}"
                 )
             });
             assert!(
-                attr.is_dir(),
+                stat.is_dir(),
                 "{source_engine:?}->{dest_engine:?}: expected directory {dir}"
             );
         }
         for file in SMALL_FILES {
-            let bytes = resolver.read_file(file.path).unwrap_or_else(|err| {
+            let bytes = vfs.read_file(file.path).unwrap_or_else(|err| {
                 panic!(
                     "{source_engine:?}->{dest_engine:?}: failed to read {}: {err:?}",
                     file.path
@@ -412,17 +375,13 @@ fn assert_destination(source_engine: Engine, image: &mut Image) {
                 file.path
             );
         }
-        assert_large_file(source_engine, dest_engine, resolver);
+        assert_large_file(source_engine, dest_engine, vfs);
     });
     assert_checker_clean(image);
 }
 
-fn assert_large_file(
-    source_engine: Engine,
-    dest_engine: Engine,
-    resolver: &mut dyn FsTreeResolver,
-) {
-    let mut file = resolver.open_file(LARGE_FILE).unwrap_or_else(|err| {
+fn assert_large_file(source_engine: Engine, dest_engine: Engine, vfs: &mut dyn FsVfs) {
+    let mut file = vfs.open_file(LARGE_FILE).unwrap_or_else(|err| {
         panic!("{source_engine:?}->{dest_engine:?}: failed to open {LARGE_FILE}: {err:?}")
     });
     assert_eq!(
@@ -448,49 +407,42 @@ fn assert_large_file(
     }
 }
 
-fn with_resolver(image: &mut Image, check: impl FnOnce(&mut dyn FsTreeResolver)) {
+fn with_vfs(image: &mut Image, check: impl FnOnce(&mut dyn FsVfs)) {
     match image.engine {
         Engine::Fat => {
             let meta = fat::FatMeta::from_io(&mut MemRimIO::new(&mut image.bytes)).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = fat::FatResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = fat::FatVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::ExFat => {
             let meta = exfat::ExFatMeta::from_io(&mut MemRimIO::new(&mut image.bytes)).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = exfat::ExFatResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = exfat::ExFatVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::Ext => {
             let meta = ext::ExtMeta::from_io(&mut MemRimIO::new(&mut image.bytes)).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = ext::ExtResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = ext::ExtVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::Ntfs => {
             let meta = ntfs::NtfsMeta::from_io(&mut MemRimIO::new(&mut image.bytes)).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = ntfs::NtfsResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = ntfs::NtfsVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::Tar => {
             let meta = tar::TarMeta::new(image.bytes.len() as u64, None).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = tar::TarResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = tar::TarVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::Zip => {
             let meta = zip::ZipMeta::new(image.bytes.len() as u64, None).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = zip::ZipResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = zip::ZipVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
         Engine::Iso => {
             let meta = iso::IsoMeta::new(image.bytes.len() as u64, None).unwrap();
-            let mut io = MemRimIO::new(&mut image.bytes);
-            let mut resolver = iso::IsoResolver::new(&mut io, &meta);
-            check(&mut resolver);
+            let mut vfs = iso::IsoVfs::new(MemRimIO::new(&mut image.bytes), meta);
+            check(&mut vfs);
         }
     }
 }
@@ -579,15 +531,12 @@ fn representable_symlinks_roundtrip_between_posix_like_engines() {
     for dest_engine in destinations {
         let mut source = build_image(Engine::Ext, symlink_tree());
         let mut dest = transfer_to_dest(&mut source, dest_engine);
-        with_resolver(&mut dest, |resolver| {
-            assert_eq!(
-                resolver.read_file("target.txt").unwrap(),
-                b"symlink target\n"
-            );
-            assert_eq!(resolver.read_link("target.link").unwrap(), "target.txt");
-            let attr = resolver.read_attributes("target.link").unwrap();
+        with_vfs(&mut dest, |vfs| {
+            assert_eq!(vfs.read_file("target.txt").unwrap(), b"symlink target\n");
+            assert_eq!(vfs.read_link("target.link").unwrap(), "target.txt");
+            let stat = vfs.stat("target.link").unwrap();
             assert!(
-                attr.is_symlink(),
+                stat.is_symlink(),
                 "{dest_engine:?} did not preserve symlink kind"
             );
         });
@@ -604,8 +553,7 @@ fn unsupported_symlinks_fail_without_silent_loss() {
         match source.engine {
             Engine::Ext => {
                 let meta = ext::ExtMeta::from_io(&mut MemRimIO::new(&mut source.bytes)).unwrap();
-                let mut src_io = MemRimIO::new(&mut source.bytes);
-                let mut resolver = ext::ExtResolver::new(&mut src_io, &meta);
+                let mut src_vfs = ext::ExtVfs::new(MemRimIO::new(&mut source.bytes), meta);
                 let mut bytes = vec![0u8; image_size(dest_engine)];
                 let result = match dest_engine {
                     Engine::Fat => {
@@ -617,7 +565,7 @@ fn unsupported_symlinks_fail_without_silent_loss() {
                             .unwrap();
                         fat::FatInjector::new(&mut io, &meta)
                             .unwrap()
-                            .inject_tree_from_resolver(&mut resolver, "/*")
+                            .inject_tree_from_vfs(&mut src_vfs, "/*")
                     }
                     Engine::ExFat => {
                         let meta = exfat::ExFatMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -627,7 +575,7 @@ fn unsupported_symlinks_fail_without_silent_loss() {
                             .unwrap();
                         exfat::ExFatInjector::new(&mut io, &meta)
                             .unwrap()
-                            .inject_tree_from_resolver(&mut resolver, "/*")
+                            .inject_tree_from_vfs(&mut src_vfs, "/*")
                     }
                     Engine::Ntfs => {
                         let meta = ntfs::NtfsMeta::new(bytes.len() as u64, Some("DST")).unwrap();
@@ -637,7 +585,7 @@ fn unsupported_symlinks_fail_without_silent_loss() {
                             .unwrap();
                         ntfs::NtfsInjector::new(&mut io, &meta)
                             .unwrap()
-                            .inject_tree_from_resolver(&mut resolver, "/*")
+                            .inject_tree_from_vfs(&mut src_vfs, "/*")
                     }
                     _ => unreachable!(),
                 };
@@ -655,8 +603,8 @@ fn posix_metadata_is_preserved_when_representable() {
     for dest_engine in destinations {
         let mut source = build_image(Engine::Ext, symlink_tree());
         let mut dest = transfer_to_dest(&mut source, dest_engine);
-        with_resolver(&mut dest, |resolver| {
-            let file_attr = resolver.read_attributes("target.txt").unwrap();
+        with_vfs(&mut dest, |vfs| {
+            let file_attr = vfs.stat("target.txt").unwrap().attr;
             assert_mode_bits(file_attr.mode, 0o640, "file", dest_engine);
             assert_eq!(
                 file_attr.uid,
@@ -674,7 +622,7 @@ fn posix_metadata_is_preserved_when_representable() {
                 "Ext->{dest_engine:?}: mtime was not preserved"
             );
 
-            let link_attr = resolver.read_attributes("target.link").unwrap();
+            let link_attr = vfs.stat("target.link").unwrap().attr;
             assert_mode_bits(link_attr.mode, 0o777, "symlink", dest_engine);
             assert_eq!(
                 link_attr.uid,
@@ -710,11 +658,11 @@ fn archive_directory_kind_contract() {
             FsNode::new_file("file.txt", b"payload".to_vec()),
         ]);
         let mut image = build_image(engine, tree);
-        with_resolver(&mut image, |resolver| {
-            assert!(resolver.exists("empty"), "{engine:?}");
-            assert!(resolver.read_dir("empty").unwrap().is_empty(), "{engine:?}");
-            assert!(resolver.read_dir("file.txt").is_err(), "{engine:?}");
-            assert!(resolver.read_dir("absent").is_err(), "{engine:?}");
+        with_vfs(&mut image, |vfs| {
+            assert!(vfs.exists("empty"), "{engine:?}");
+            assert!(vfs.read_dir("empty").unwrap().is_empty(), "{engine:?}");
+            assert!(vfs.read_dir("file.txt").is_err(), "{engine:?}");
+            assert!(vfs.read_dir("absent").is_err(), "{engine:?}");
         });
     }
 }

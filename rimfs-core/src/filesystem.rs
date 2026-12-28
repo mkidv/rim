@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! Unified filesystem driver interfaces (FsFormatter, FsInjector, FsResolver, FsChecker).
+//! Unified filesystem driver interfaces (`FsFormatter`, `FsInjector`, `FsVfs`, `FsChecker`).
 
 use rimio::RimIO;
 
@@ -27,8 +27,8 @@ pub trait FsFilesystem<'a> {
     /// Checker responsible for internal structural validations of the FS.
     type Checker: FsChecker + 'a;
 
-    /// Resolver responsible for resolving paths and ensuring filesystem consistency.
-    type Resolver: FsTreeResolver + 'a;
+    /// VFS responsible for read-only path navigation and verification.
+    type Vfs: FsVfs + 'a;
 
     /// Creates a new instance of the formatter.
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter;
@@ -42,7 +42,7 @@ pub trait FsFilesystem<'a> {
     /// Creates a new checker from the metadata.
     fn checker(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Checker;
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver;
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs;
 
     /// Optional: FS name for dynamic identification (usable in a registry)
     fn identifier() -> &'static str {

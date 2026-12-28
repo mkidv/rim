@@ -14,7 +14,6 @@ use zerocopy::FromBytes;
 use crate::attr::NtfsFileAttributes;
 use crate::constant::*;
 use crate::core::errors::{FsResolverError, FsResolverResult};
-use crate::core::resolver::FsTreeResolver;
 use crate::core::resolver::attr::FileAttributes;
 use crate::meta::NtfsMeta;
 use crate::mft;
@@ -553,10 +552,8 @@ use crate::core::resolver::walker::WalkerDataSource;
 
 #[derive(Debug, Clone)]
 pub struct NtfsDirEntry {
-    pub name: String,
     pub mft_num: u64,
     pub is_dir: bool,
-    pub attr: FileAttributes,
 }
 
 impl<'a, IO: RimRead + ?Sized> WalkerDataSource for NtfsResolver<'a, IO> {
@@ -579,10 +576,8 @@ impl<'a, IO: RimRead + ?Sized> WalkerDataSource for NtfsResolver<'a, IO> {
             for (entry_name, mft_num, attr, _) in entries {
                 if eq_utf8_to_utf16_upcase(entry_name, &target_u16, &self.upcase) {
                     return Ok(Some(NtfsDirEntry {
-                        name: entry_name.clone(),
                         mft_num: *mft_num,
                         is_dir: attr.is_dir(),
-                        attr: attr.clone(),
                     }));
                 }
             }
@@ -699,8 +694,8 @@ impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         crate::ensure!(found, FsResolverError::NotFound);
 
@@ -709,7 +704,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
         Ok(entries.iter().map(|(name, _, _, _)| name.clone()).collect())
     }
 
-    fn open_file<'c>(
+    pub(crate) fn open_file<'c>(
         &'c mut self,
         path: &str,
     ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
@@ -729,7 +724,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
         }
     }
 
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
+    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsResolverError::NotFound);
@@ -933,14 +928,16 @@ mod regression_tests {
             changed[offset + 56..offset + 64].copy_from_slice(&4u64.to_le_bytes());
             crate::utils::apply_usa_fixup(&mut changed, meta.bytes_per_sector as usize);
             crate::mft::write_record(&mut io, &meta, id, &changed).unwrap();
-            let mut resolver = NtfsResolver::new(&mut io, &meta);
             if flags != 0 {
+                let mut resolver = NtfsResolver::new(&mut io, &meta);
                 assert!(matches!(
                     resolver.open_file("probe"),
                     Err(FsResolverError::Unsupported)
                 ));
             } else {
-                let content = resolver.read_file("probe").unwrap();
+                use rimfs_core::vfs::FsVfs;
+                let mut vfs = crate::vfs::NtfsVfs::new(&mut io, meta.clone());
+                let content = vfs.read_file("probe").unwrap();
                 assert_eq!(&content[..4], &[0x5a; 4]);
                 assert!(content[4..].iter().all(|b| *b == 0));
             }

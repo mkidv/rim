@@ -1,11 +1,8 @@
-use crate::{ZipChecker, ZipFormatter, ZipInjector, ZipMeta, ZipResolver};
+use crate::{ZipChecker, ZipFormatter, ZipInjector, ZipMeta, ZipVfs};
 use alloc::vec;
 use rimfs_core::{
-    checker::FsChecker,
-    formatter::FsFormatter,
-    injector::FsTreeInjector,
-    resolver::{FsNode, FsTreeResolver},
-    testing::FailingRimIO,
+    checker::FsChecker, formatter::FsFormatter, injector::FsTreeInjector, resolver::FsNode,
+    testing::FailingRimIO, vfs::FsVfs,
 };
 use rimio::{MemRimIO, SliceRimIO};
 
@@ -24,8 +21,7 @@ fn reformat_and_shorter_replacement_remove_stale_directory() {
             let reopened = ZipMeta::from_io(&mut io).unwrap();
             assert_eq!(reopened.total_size, 65536);
             assert_eq!(
-                ZipResolver::try_new(&mut io, &reopened)
-                    .unwrap()
+                ZipVfs::new(&mut io, reopened.clone())
                     .read_file("old.bin")
                     .unwrap(),
                 vec![0x42; 16384]
@@ -33,8 +29,7 @@ fn reformat_and_shorter_replacement_remove_stale_directory() {
             if let Some(full) = full {
                 ZipFormatter::new(&mut io, &reopened).format(full).unwrap();
                 assert!(
-                    ZipResolver::try_new(&mut io, &reopened)
-                        .unwrap()
+                    ZipVfs::new(&mut io, reopened.clone())
                         .read_dir("/")
                         .unwrap()
                         .is_empty()
@@ -52,11 +47,11 @@ fn reformat_and_shorter_replacement_remove_stale_directory() {
                 .inject_tree(&mut FsNode::new_file("new.bin", b"new".to_vec()))
                 .unwrap();
             let meta = ZipMeta::from_io(&mut io).unwrap();
-            let mut resolver = ZipResolver::try_new(&mut io, &meta).unwrap();
-            assert_eq!(resolver.read_dir("/").unwrap(), ["new.bin"]);
-            assert_eq!(resolver.read_file("new.bin").unwrap(), b"new");
-            assert!(!resolver.exists("old.bin"));
-            drop(resolver);
+            let mut vfs = ZipVfs::new(&mut io, meta.clone());
+            assert_eq!(vfs.read_dir("/").unwrap(), ["new.bin"]);
+            assert_eq!(vfs.read_file("new.bin").unwrap(), b"new");
+            assert!(!vfs.exists("old.bin"));
+            drop(vfs);
             assert!(
                 ZipChecker::new(&mut io, &meta)
                     .check_all()
@@ -194,6 +189,6 @@ fn successive_flushes_avoid_redundant_tail_cleaning() {
     assert_eq!(write_tail.load(Ordering::Relaxed), writes_before_third);
 
     drop(injector);
-    let mut resolver = ZipResolver::try_new(&mut io, &meta).unwrap();
-    assert_eq!(resolver.read_file("hello.txt").unwrap(), b"hello");
+    let mut vfs = ZipVfs::new(&mut io, meta);
+    assert_eq!(vfs.read_file("hello.txt").unwrap(), b"hello");
 }

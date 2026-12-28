@@ -16,7 +16,6 @@ mod formatter;
 mod injector;
 mod layout;
 mod meta;
-mod resolver;
 pub mod types;
 pub mod vfs;
 
@@ -26,9 +25,8 @@ pub use filesystem::Iso;
 pub use formatter::IsoFormatter;
 pub use injector::IsoInjector;
 pub use meta::IsoMeta;
-pub use resolver::{ElToritoBootEntry, IsoResolvedEntry, IsoResolver};
 pub use types::{ISO_SECTOR_SIZE, IsoHandle};
-pub use vfs::{IsoFsDriver, IsoVfs};
+pub use vfs::{ElToritoBootEntry, IsoFsDriver, IsoResolvedEntry, IsoVfs};
 
 pub mod traits {
     pub use super::allocator::IsoAllocator;
@@ -36,8 +34,8 @@ pub mod traits {
     pub use super::formatter::IsoFormatter;
     pub use super::injector::IsoInjector;
     pub use super::meta::IsoMeta;
-    pub use super::resolver::{ElToritoBootEntry, IsoResolver};
     pub use super::types::{ISO_SECTOR_SIZE, IsoHandle};
+    pub use super::vfs::{ElToritoBootEntry, IsoFsDriver, IsoVfs};
 }
 
 pub mod prelude {

@@ -44,9 +44,7 @@ pub mod traits {
     pub use super::injector::{FsContext, FsInjector, FsTreeInjector};
     pub use super::meta::FsMeta;
     #[cfg(feature = "alloc")]
-    pub use super::resolver::{
-        FsNode, FsResolver, FsTreeResolver, attr::FileAttributes, attr::NodeKind,
-    };
+    pub use super::resolver::{FsNode, attr::FileAttributes, attr::NodeKind};
     pub use super::validate::Validate;
     #[cfg(feature = "alloc")]
     pub use super::vfs::{

@@ -6,8 +6,8 @@ use crate::checker::IsoChecker;
 use crate::formatter::IsoFormatter;
 use crate::injector::IsoInjector;
 use crate::meta::IsoMeta;
-use crate::resolver::IsoResolver;
 use crate::types::IsoHandle;
+use crate::vfs::IsoVfs;
 use rimfs_core::FsInjectorResult;
 use rimfs_core::filesystem::FsFilesystem;
 use rimio::RimIO;
@@ -22,7 +22,7 @@ impl<'a> FsFilesystem<'a> for Iso {
     type Formatter = IsoFormatter<'a, dyn RimIO + 'a>;
     type Injector = IsoInjector<'a, dyn RimIO + 'a>;
     type Checker = IsoChecker<'a, dyn RimIO + 'a>;
-    type Resolver = IsoResolver<'a, dyn RimIO + 'a>;
+    type Vfs = IsoVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         IsoFormatter::new(io, meta)
@@ -39,8 +39,8 @@ impl<'a> FsFilesystem<'a> for Iso {
         IsoChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        IsoResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        IsoVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

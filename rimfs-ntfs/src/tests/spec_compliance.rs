@@ -580,7 +580,7 @@ fn test_root_directory_preserves_system_entries_and_sd_after_injection() {
     use crate::core::resolver::attr::FileAttributes;
     use crate::injector::NtfsInjector;
     use rimfs_core::injector::FsTreeInjector;
-    use rimfs_core::resolver::FsTreeResolver;
+    use rimfs_core::vfs::FsVfs;
 
     let (meta, mut io) = make_formatted_volume(32);
     {
@@ -638,8 +638,8 @@ fn test_root_directory_preserves_system_entries_and_sd_after_injection() {
     );
 
     // 3. Root directory must contain all 12 system files + TEST.TXT + SUBDIR
-    let mut resolver = crate::resolver::NtfsResolver::new(&mut io, &meta);
-    let entries = resolver.read_dir("/").unwrap();
+    let mut vfs = crate::vfs::NtfsVfs::new(&mut io, meta.clone());
+    let entries = vfs.read_dir("/").unwrap();
     let expected_names = [
         "$AttrDef", "$BadClus", "$Bitmap", "$Boot", "$Extend", "$LogFile", "$MFT", "$MFTMirr",
         "$Secure", "$UpCase", "$Volume", "TEST.TXT", "SUBDIR",

@@ -3,7 +3,7 @@
 //! TAR archive format and block boundary checker.
 
 use crate::meta::TarMeta;
-use crate::resolver::TarResolver;
+use crate::vfs::read_ops::TarResolver;
 use rimfs_core::checker::{FsChecker, FsCheckerResult, VerifierOptionsLike, VerifyReport};
 use rimfs_core::errors::{FsCheckerError, FsResolverError};
 use rimio::RimRead;

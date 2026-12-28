@@ -682,7 +682,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<NtfsHandle> for NtfsInjector<'a, IO>
 mod tests {
     use super::*;
     use crate::checker::NtfsChecker;
-    use crate::resolver::NtfsResolver;
+    use crate::vfs::NtfsVfs;
     use rimfs_core::checker::FsChecker;
     use rimfs_core::testing::{ExpectedFile, assert_files, assert_no_errors, nested_files_tree};
     use rimio::prelude::MemRimIO;
@@ -707,9 +707,9 @@ mod tests {
         let report = checker.check_all().unwrap();
         assert_no_errors(&report);
 
-        let mut resolver = NtfsResolver::new(&mut io, &meta);
+        let mut vfs = NtfsVfs::new(&mut io, meta.clone());
         assert_files(
-            &mut resolver,
+            &mut vfs,
             &[
                 ExpectedFile {
                     path: "/subdir/hello.txt",

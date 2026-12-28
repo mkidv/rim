@@ -40,6 +40,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Removed
 
+*   Remove `FsTreeResolver`, `FsResolver`, `FsTreeInjector::inject_tree_from_resolver`, and all public `*Resolver` structs (`FatResolver`, `ExFatResolver`, `ExtResolver`, `NtfsResolver`, `TarResolver`, `ZipResolver`, `IsoResolver`) — making `FsVfs` / `FsVfsMut` the sole public filesystem abstraction across the workspace (internal read helpers moved to `vfs::read_ops`, `FsFilesystem::Resolver` replaced by `FsFilesystem::Vfs`).
 *   Remove legacy `StdResolver`, `StdInjector`, `SubpathInjector`, `DryRunStdInjector`, and `copy_tree` in favor of `StdVfs`, `DryRunVfs`, `copy_vfs`, and `FsTreeInjector::inject_tree_from_vfs`.
 
 ## [0.11.0] - 2026-12-28

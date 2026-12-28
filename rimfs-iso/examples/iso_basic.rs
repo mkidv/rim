@@ -36,9 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut resolve_io = IOCounter::with_align(check_io.into_inner(), align);
     let t = Instant::now();
-    let mut resolver = IsoResolver::new(&mut resolve_io, &meta);
-    assert_eq!(resolver.read_file("hello.txt")?, b"hello from ISO 9660\n");
-    assert_eq!(resolver.read_link("hello.link")?, "hello.txt");
+    let mut vfs = IsoVfs::new(&mut resolve_io, meta.clone());
+    assert_eq!(vfs.read_file("hello.txt")?, b"hello from ISO 9660\n");
+    assert_eq!(vfs.read_link("hello.link")?, "hello.txt");
     let resolve = (t.elapsed(), resolve_io.snapshot());
 
     println!("ISO example completed in {:?}", total.elapsed());

@@ -15,6 +15,7 @@ use std::{
     vec::Vec,
 };
 
+use super::read_ops::ExFatResolver;
 use super::{BatchDirContext, ExFatVfs, PendingDir};
 use crate::allocator::{ExFatAllocator, ExFatHandle, FsAllocator};
 use crate::constant::{EXFAT_ENTRY_NAME, EXFAT_ENTRY_PRIMARY, EXFAT_ENTRY_STREAM, EXFAT_EOD};
@@ -23,14 +24,13 @@ use crate::core::cursor::ClusterCursor;
 use crate::core::errors::FsAllocatorError;
 use crate::core::fat::{FatDriver, FatFsMeta};
 use crate::core::meta::FsMeta;
-use crate::core::resolver::{FileAttributes, FsTreeResolver};
+use crate::core::resolver::FileAttributes;
 use crate::core::utils::stream_copy::write_stream_to_run_list;
 use crate::core::vfs::{
     AbortOutcome, FsVfsError, FsVfsMut, FsVfsResult, MutationState, is_ancestor_or_same_dir,
     normalize_vfs_path, split_parent_and_name,
 };
 use crate::meta::ExFatMeta;
-use crate::resolver::ExFatResolver;
 use crate::types::{ExFatEntries, ExFatEodEntry};
 use crate::upcase::UpcaseHandle;
 use rimio::{

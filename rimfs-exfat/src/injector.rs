@@ -248,8 +248,8 @@ mod tests {
         let mut checker = ExFatChecker::new(&mut io, &meta);
         checker.fast_check().expect("check failed");
 
-        let mut parser_back = ExFatResolver::new(&mut io, &meta);
-        let mut parsed_tree = parser_back.resolve_tree("/*").expect("resolve_tree failed");
+        let mut vfs = ExFatVfs::new(&mut io, meta.clone());
+        let mut parsed_tree = vfs.resolve_tree("/*").expect("resolve_tree failed");
 
         assert_structural_tree_eq(&mut tree, &mut parsed_tree, "exFAT");
     }

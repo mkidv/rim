@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! ZIP Virtual Filesystem (`ZipVfs<IO>`) and strict registry driver (`ZipFsDriver`).
+//! ISO 9660 Virtual Filesystem (`IsoVfs<IO>`) and strict registry driver (`IsoFsDriver`).
+
+pub(crate) mod read_ops;
+
+pub use read_ops::{ElToritoBootEntry, IsoResolvedEntry};
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -10,39 +14,35 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 use rimio::{RimIO, RimIOError, RimRead};
 
-use crate::checker::ZipChecker;
+use crate::checker::IsoChecker;
 use crate::core::checker::VerifyReport;
-use crate::core::errors::{FsError, FsResolverResult};
 use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
-use crate::core::resolver::{FsTreeResolver, PathIndex};
+use crate::core::resolver::path_index::PathIndex;
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
     VfsCapabilities, VfsMutationGuard, VfsStat,
 };
-use crate::injector::ZipInjector;
-use crate::meta::ZipMeta;
-#[cfg(feature = "deflate")]
-use crate::resolver::DeflateStreamingReader;
-use crate::resolver::{Crc32StoredReader, ZipResolver, ZipStreamSpec};
-use crate::types::ZipEntry;
+use crate::injector::IsoInjector;
+use crate::meta::IsoMeta;
+use crate::types::{ISO_SECTOR_SIZE, ISO_STANDARD_ID, VD_PRIMARY};
+use read_ops::IsoResolver;
 
-/// Unified generic ZIP archive VFS structure.
+/// Unified generic ISO 9660 / Joliet / Rock Ridge VFS structure.
 ///
-/// - `ZipVfs::open(io)` / `ZipVfs::new(io, meta)`: read-only archive navigation (`can_read = true`),
-///   lazily caching the parsed Central Directory index across calls.
-/// - `ZipVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
-pub struct ZipVfs<IO> {
+/// - `IsoVfs::open(io)` / `IsoVfs::new(io, meta)`: read-only image navigation (`can_read = true`).
+/// - `IsoVfs::new_mut(io, meta)`: global-layout batch mastering (`can_write = true, can_batch = true`).
+pub struct IsoVfs<IO> {
     io: IO,
-    meta: ZipMeta,
+    meta: IsoMeta,
     create_mode: bool,
     guard: VfsMutationGuard,
-    cached_index: Option<PathIndex<ZipEntry>>,
+    cached_index: Option<PathIndex<IsoResolvedEntry>>,
 }
 
-impl<IO> ZipVfs<IO> {
-    pub fn new(io: IO, meta: ZipMeta) -> Self {
+impl<IO> IsoVfs<IO> {
+    pub fn new(io: IO, meta: IsoMeta) -> Self {
         Self {
             io,
             meta,
@@ -52,7 +52,7 @@ impl<IO> ZipVfs<IO> {
         }
     }
 
-    pub fn new_mut(io: IO, meta: ZipMeta) -> Self {
+    pub fn new_mut(io: IO, meta: IsoMeta) -> Self {
         Self {
             io,
             meta,
@@ -63,7 +63,7 @@ impl<IO> ZipVfs<IO> {
     }
 
     #[inline]
-    pub fn meta(&self) -> &ZipMeta {
+    pub fn meta(&self) -> &IsoMeta {
         &self.meta
     }
 
@@ -73,29 +73,48 @@ impl<IO> ZipVfs<IO> {
     }
 }
 
-impl<IO: RimRead> ZipVfs<IO> {
+impl<IO: RimRead> IsoVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
-        let meta = ZipMeta::from_io(&mut io)?;
-        Ok(Self::new(io, meta))
+        let len = io.total_size().unwrap_or(0);
+        let meta = IsoMeta::new(len, None)?;
+        let index = IsoResolver::try_new(&mut io, &meta)?.into_index();
+        Ok(Self {
+            io,
+            meta,
+            create_mode: false,
+            guard: VfsMutationGuard::new(),
+            cached_index: Some(index),
+        })
     }
 
+    /// Runs `f` with a resolver backed by the lazily cached ISO directory index.
     fn with_resolver<T>(
         &mut self,
-        f: impl FnOnce(&mut ZipResolver<'_, IO>) -> FsResolverResult<T>,
+        f: impl FnOnce(&mut IsoResolver<'_, IO>) -> FsVfsResult<T>,
     ) -> FsVfsResult<T> {
         let mut resolver = match self.cached_index.take() {
-            Some(idx) => ZipResolver::from_index(&mut self.io, &self.meta, idx),
-            None => ZipResolver::try_new(&mut self.io, &self.meta)?,
+            Some(index) => IsoResolver::from_index(&mut self.io, &self.meta, index),
+            None => IsoResolver::try_new(&mut self.io, &self.meta)?,
         };
         let res = f(&mut resolver);
         self.cached_index = Some(resolver.into_index());
-        Ok(res?)
+        res
+    }
+
+    /// Locates the EFI boot entry in the El Torito Boot Catalog if present.
+    pub fn el_torito_efi_boot_entry(&mut self) -> FsVfsResult<Option<ElToritoBootEntry>> {
+        Ok(read_ops::el_torito_efi_boot_entry(&mut self.io)?)
+    }
+
+    /// Opens the EFI El Torito boot image as a lazy streaming `RimRead` without whole-image memory allocation.
+    pub fn open_el_torito_efi_image(&mut self) -> FsVfsResult<Option<Box<dyn RimRead + '_>>> {
+        Ok(read_ops::open_el_torito_efi_image(&mut self.io)?)
     }
 }
 
-impl<IO: RimRead> FsVfs for ZipVfs<IO> {
+impl<IO: RimRead> FsVfs for IsoVfs<IO> {
     fn identifier(&self) -> &'static str {
-        "ZIP"
+        "ISO9660"
     }
 
     fn capabilities(&self) -> VfsCapabilities {
@@ -107,84 +126,67 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
                 can_rename: false,
                 can_replace: false,
                 can_batch: true,
-                case_sensitive: true,
+                case_sensitive: false,
                 supports_symlinks: true,
             }
         } else {
-            VfsCapabilities::read_only(true, true)
+            VfsCapabilities::read_only(false, true)
         }
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        let (attr, size) = self.with_resolver(|r| r.stat_cached(path))?;
-        if attr.is_dir() {
-            Ok(VfsStat::new_dir(attr))
-        } else if attr.is_symlink() {
-            Ok(VfsStat::new_symlink(size, attr))
-        } else {
-            Ok(VfsStat::new_file(size.unwrap_or(0), attr))
-        }
+        self.with_resolver(|resolver| {
+            let attr = resolver.read_attributes(path)?;
+            if attr.is_dir() {
+                Ok(VfsStat::new_dir(attr))
+            } else if attr.is_symlink() {
+                let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
+                Ok(VfsStat::new_symlink(target_len, attr))
+            } else {
+                let (_, size) = resolver.file_extent(path)?;
+                Ok(VfsStat::new_file(size, attr))
+            }
+        })
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        self.with_resolver(|r| r.read_dir(path))
+        self.with_resolver(|resolver| Ok(resolver.read_dir(path)?))
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        let spec = self.with_resolver(|r| r.file_stream_spec(path))?;
-        match spec {
-            ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
-            ZipStreamSpec::Stored {
-                data_offset,
-                size,
-                crc32,
-            } => Ok(Box::new(Crc32StoredReader::new(
-                &mut self.io,
-                data_offset,
-                size,
-                crc32,
-            ))),
-            #[cfg(feature = "deflate")]
-            ZipStreamSpec::Deflate {
-                data_offset,
-                compressed_size,
-                uncompressed_size,
-                crc32,
-            } => Ok(Box::new(DeflateStreamingReader::new(
-                &mut self.io,
-                data_offset,
-                compressed_size,
-                uncompressed_size,
-                crc32,
-            ))),
-        }
+        let (phys_offset, size) = self.with_resolver(|resolver| Ok(resolver.file_extent(path)?))?;
+        Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
+            &mut self.io,
+            phys_offset,
+            size,
+        )))
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        self.with_resolver(|r| r.read_link(path))
+        self.with_resolver(|resolver| Ok(resolver.read_link(path)?))
     }
 }
 
-impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
+impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
     fn mutation_state(&self) -> MutationState {
         self.guard.state()
     }
 
     fn create_dir(&mut self, _path: &str, _attr: &FileAttributes) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives are sequential write-once; use import_tree/import_node",
+            "ISO 9660 mastering requires global layout; use import_tree/import_node",
         ))
     }
 
@@ -197,19 +199,19 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
         _overwrite: bool,
     ) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives are sequential write-once; use import_tree/import_node",
+            "ISO 9660 mastering requires global layout; use import_tree/import_node",
         ))
     }
 
     fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives do not support in-place removal",
+            "ISO 9660 does not support in-place removal",
         ))
     }
 
     fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives do not support in-place rename",
+            "ISO 9660 does not support in-place rename",
         ))
     }
 
@@ -223,7 +225,7 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
 
     fn begin_batch(&mut self) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "Use import_tree/import_node for sequential ZIP creation",
+            "Use import_tree/import_node for ISO 9660 mastering",
         ))
     }
 
@@ -245,7 +247,7 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
@@ -260,7 +262,7 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree(node) {
             Ok(()) => Ok(FsNodeCounts::default()),
             Err(e) => {
@@ -271,48 +273,38 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
     }
 }
 
-/// Modular [`FsDriver`] implementation for ZIP archives.
+/// Modular [`FsDriver`] implementation for ISO 9660 images.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ZipFsDriver;
+pub struct IsoFsDriver;
 
-impl ZipFsDriver {
+impl IsoFsDriver {
     pub const fn new() -> Self {
         Self
     }
 }
 
-impl FsDriver for ZipFsDriver {
+impl FsDriver for IsoFsDriver {
     fn identifier(&self) -> &'static str {
-        "ZIP"
+        "ISO9660"
     }
 
     fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let mut sig = [0u8; 4];
-        match io.read_at(0, &mut sig) {
+        let pvd_offset = 16u64 * ISO_SECTOR_SIZE as u64;
+        let mut header = [0u8; 7];
+        match io.read_at(pvd_offset, &mut header) {
             Ok(()) => {}
             Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
             Err(e) => return Err(FsVfsError::IO(e)),
         }
-        let has_pk_sig = &sig == b"PK\x03\x04" || &sig == b"PK\x05\x06" || &sig == b"PK\x07\x08";
-        match ZipMeta::from_io(io) {
-            Ok(_) => Ok(ProbeMatch::Matched),
-            Err(FsError::IO(RimIOError::OutOfBounds)) => {
-                if has_pk_sig {
-                    Ok(ProbeMatch::Corrupted("Truncated ZIP archive"))
-                } else {
-                    Ok(ProbeMatch::NoMatch)
-                }
-            }
-            Err(FsError::IO(e)) => Err(FsVfsError::IO(e)),
-            Err(FsError::Invalid(msg)) => {
-                if has_pk_sig {
-                    Ok(ProbeMatch::Corrupted(msg))
-                } else {
-                    Ok(ProbeMatch::NoMatch)
-                }
-            }
-            Err(_) => Ok(ProbeMatch::NoMatch),
+        if &header[1..6] != ISO_STANDARD_ID {
+            return Ok(ProbeMatch::NoMatch);
         }
+        if header[0] != VD_PRIMARY || header[6] != 1 {
+            return Ok(ProbeMatch::Corrupted(
+                "Invalid ISO 9660 Primary Volume Descriptor",
+            ));
+        }
+        Ok(ProbeMatch::Matched)
     }
 
     fn open_read<'a>(
@@ -320,7 +312,7 @@ impl FsDriver for ZipFsDriver {
         io: Box<dyn RimRead + 'a>,
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        Ok(Box::new(ZipVfs::open(io)?))
+        Ok(Box::new(IsoVfs::open(io)?))
     }
 
     fn open_mut<'a>(
@@ -329,14 +321,15 @@ impl FsDriver for ZipFsDriver {
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
         Err(FsVfsError::Unsupported(
-            "ZIP archives are sequential write-once; use ZipVfs::new_mut for creation",
+            "ISO 9660 is a read-only mastering format; use IsoVfs::new_mut for creation",
         ))
     }
 
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
-        let meta = ZipMeta::from_io(io)?;
-        let mut checker = ZipChecker::new(io, &meta);
+        let len = io.total_size().unwrap_or(0);
+        let meta = IsoMeta::new(len, None)?;
+        let mut checker = IsoChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

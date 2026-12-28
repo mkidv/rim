@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Multi-engine Criterion benchmark comparing unified `FsVfs` / `FsVfsMut`
-//! against legacy `FsTreeResolver` / `FsTreeInjector` across all 7 engines.
+//! single-pass listing and batch import against N+1 `read_dir` + `stat` and `FsTreeInjector`.
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use rimfs::{
-    FsFormatter, FsTreeInjector, FsTreeResolver, FsVfs, FsVfsMut,
+    FsFormatter, FsTreeInjector, FsVfs, FsVfsMut,
     core::resolver::{FileAttributes, FsNode},
     exfat::*,
     ext::*,
@@ -229,13 +229,12 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("FAT32/Resolver_N+1", |b| {
+        group.bench_function("FAT32/Vfs_N+1", |b| {
             b.iter(|| {
-                let mut io = SliceRimIO::new(&disk);
-                let mut r = FatResolver::new(&mut io, &meta);
-                let names = r.read_dir("/data").unwrap();
+                let mut vfs = FatVfs::new(SliceRimIO::new(&disk), meta.clone());
+                let names = vfs.read_dir("/data").unwrap();
                 for n in &names {
-                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                    let _ = vfs.stat(&format!("/data/{n}")).unwrap();
                 }
                 names.len()
             });
@@ -260,13 +259,12 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("ExFAT/Resolver_N+1", |b| {
+        group.bench_function("ExFAT/Vfs_N+1", |b| {
             b.iter(|| {
-                let mut io = SliceRimIO::new(&disk);
-                let mut r = ExFatResolver::new(&mut io, &meta);
-                let names = r.read_dir("/data").unwrap();
+                let mut vfs = ExFatVfs::new(SliceRimIO::new(&disk), meta.clone());
+                let names = vfs.read_dir("/data").unwrap();
                 for n in &names {
-                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                    let _ = vfs.stat(&format!("/data/{n}")).unwrap();
                 }
                 names.len()
             });
@@ -291,13 +289,12 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("EXT4/Resolver_N+1", |b| {
+        group.bench_function("EXT4/Vfs_N+1", |b| {
             b.iter(|| {
-                let mut io = SliceRimIO::new(&disk);
-                let mut r = ExtResolver::new(&mut io, &meta);
-                let names = r.read_dir("/data").unwrap();
+                let mut vfs = ExtVfs::new(SliceRimIO::new(&disk), meta.clone());
+                let names = vfs.read_dir("/data").unwrap();
                 for n in &names {
-                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                    let _ = vfs.stat(&format!("/data/{n}")).unwrap();
                 }
                 names.len()
             });
@@ -322,13 +319,12 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
                 .inject_tree(&mut build_tree())
                 .unwrap();
         }
-        group.bench_function("NTFS/Resolver_N+1", |b| {
+        group.bench_function("NTFS/Vfs_N+1", |b| {
             b.iter(|| {
-                let mut io = SliceRimIO::new(&disk);
-                let mut r = NtfsResolver::new(&mut io, &meta);
-                let names = r.read_dir("/data").unwrap();
+                let mut vfs = NtfsVfs::new(SliceRimIO::new(&disk), meta.clone());
+                let names = vfs.read_dir("/data").unwrap();
                 for n in &names {
-                    let _ = r.read_attributes(&format!("/data/{n}")).unwrap();
+                    let _ = vfs.stat(&format!("/data/{n}")).unwrap();
                 }
                 names.len()
             });

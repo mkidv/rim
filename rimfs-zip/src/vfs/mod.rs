@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! POSIX USTAR TAR Virtual Filesystem (`TarVfs<IO>`) and strict registry driver (`TarFsDriver`).
+//! ZIP Virtual Filesystem (`ZipVfs<IO>`) and strict registry driver (`ZipFsDriver`).
+
+pub(crate) mod read_ops;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -8,55 +10,62 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 #[cfg(feature = "std")]
 use std::{boxed::Box, string::String, vec::Vec};
 
-use rimio::{RimIO, RimIOError, RimRead, RimReadStructExt};
+use rimio::{RimIO, RimIOError, RimRead};
 
-use crate::checker::TarChecker;
+use crate::checker::ZipChecker;
 use crate::core::checker::VerifyReport;
+use crate::core::errors::{FsError, FsResolverResult};
 use crate::core::injector::FsTreeInjector;
-use crate::core::resolver::FsTreeResolver;
+use crate::core::resolver::PathIndex;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
     VfsCapabilities, VfsMutationGuard, VfsStat,
 };
-use crate::injector::TarInjector;
-use crate::meta::TarMeta;
-use crate::resolver::TarResolver;
-use crate::types::{TAR_BLOCK_SIZE, USTAR_MAGIC, UstarHeader, parse_octal};
+use crate::injector::ZipInjector;
+use crate::meta::ZipMeta;
+use crate::types::ZipEntry;
+#[cfg(feature = "deflate")]
+use read_ops::DeflateStreamingReader;
+use read_ops::{Crc32StoredReader, ZipResolver, ZipStreamSpec};
 
-/// Unified generic TAR archive VFS structure.
+/// Unified generic ZIP archive VFS structure.
 ///
-/// - `TarVfs::open(io)` / `TarVfs::new(io, meta)`: read-only archive navigation (`can_read = true`).
-/// - `TarVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
-pub struct TarVfs<IO> {
+/// - `ZipVfs::open(io)` / `ZipVfs::new(io, meta)`: read-only archive navigation (`can_read = true`),
+///   lazily caching the parsed Central Directory index across calls.
+/// - `ZipVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
+pub struct ZipVfs<IO> {
     io: IO,
-    meta: TarMeta,
+    meta: ZipMeta,
     create_mode: bool,
     guard: VfsMutationGuard,
+    cached_index: Option<PathIndex<ZipEntry>>,
 }
 
-impl<IO> TarVfs<IO> {
-    pub fn new(io: IO, meta: TarMeta) -> Self {
+impl<IO> ZipVfs<IO> {
+    pub fn new(io: IO, meta: ZipMeta) -> Self {
         Self {
             io,
             meta,
             create_mode: false,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
-    pub fn new_mut(io: IO, meta: TarMeta) -> Self {
+    pub fn new_mut(io: IO, meta: ZipMeta) -> Self {
         Self {
             io,
             meta,
             create_mode: true,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
     #[inline]
-    pub fn meta(&self) -> &TarMeta {
+    pub fn meta(&self) -> &ZipMeta {
         &self.meta
     }
 
@@ -66,17 +75,29 @@ impl<IO> TarVfs<IO> {
     }
 }
 
-impl<IO: RimRead> TarVfs<IO> {
+impl<IO: RimRead> ZipVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
-        let len = io.total_size().unwrap_or(0);
-        let meta = TarMeta::new(len, None)?;
+        let meta = ZipMeta::from_io(&mut io)?;
         Ok(Self::new(io, meta))
+    }
+
+    fn with_resolver<T>(
+        &mut self,
+        f: impl FnOnce(&mut ZipResolver<'_, IO>) -> FsResolverResult<T>,
+    ) -> FsVfsResult<T> {
+        let mut resolver = match self.cached_index.take() {
+            Some(idx) => ZipResolver::from_index(&mut self.io, &self.meta, idx),
+            None => ZipResolver::try_new(&mut self.io, &self.meta)?,
+        };
+        let res = f(&mut resolver);
+        self.cached_index = Some(resolver.into_index());
+        Ok(res?)
     }
 }
 
-impl<IO: RimRead> FsVfs for TarVfs<IO> {
+impl<IO: RimRead> FsVfs for ZipVfs<IO> {
     fn identifier(&self) -> &'static str {
-        "TAR"
+        "ZIP"
     }
 
     fn capabilities(&self) -> VfsCapabilities {
@@ -98,66 +119,74 @@ impl<IO: RimRead> FsVfs for TarVfs<IO> {
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        let attr = resolver.read_attributes(path)?;
+        let (attr, size) = self.with_resolver(|r| r.stat_cached(path))?;
         if attr.is_dir() {
             Ok(VfsStat::new_dir(attr))
         } else if attr.is_symlink() {
-            let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
-            Ok(VfsStat::new_symlink(target_len, attr))
+            Ok(VfsStat::new_symlink(size, attr))
         } else {
-            let mut f = resolver.open_file(path)?;
-            let size = f.total_size().map_err(FsVfsError::IO)?;
-            Ok(VfsStat::new_file(size, attr))
+            Ok(VfsStat::new_file(size.unwrap_or(0), attr))
         }
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
+        self.with_resolver(|r| r.read_dir(path))
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let (data_offset, size) = {
-            let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-            let (entry, _) = resolver.resolve_entry(path)?;
-            if entry.is_dir() {
-                return Err(FsVfsError::IsADirectory);
-            }
-            (entry.data_offset, entry.size)
-        };
-        Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
-            &mut self.io,
-            data_offset,
-            size,
-        )))
+        let spec = self.with_resolver(|r| r.file_stream_spec(path))?;
+        match spec {
+            ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
+            ZipStreamSpec::Stored {
+                data_offset,
+                size,
+                crc32,
+            } => Ok(Box::new(Crc32StoredReader::new(
+                &mut self.io,
+                data_offset,
+                size,
+                crc32,
+            ))),
+            #[cfg(feature = "deflate")]
+            ZipStreamSpec::Deflate {
+                data_offset,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+            } => Ok(Box::new(DeflateStreamingReader::new(
+                &mut self.io,
+                data_offset,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+            ))),
+        }
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_link(path)?)
+        self.with_resolver(|r| r.read_link(path))
     }
 }
 
-impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
+impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
     fn mutation_state(&self) -> MutationState {
         self.guard.state()
     }
 
     fn create_dir(&mut self, _path: &str, _attr: &FileAttributes) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "TAR archives are sequential write-once; use import_tree/import_node",
+            "ZIP archives are sequential write-once; use import_tree/import_node",
         ))
     }
 
@@ -170,19 +199,19 @@ impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
         _overwrite: bool,
     ) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "TAR archives are sequential write-once; use import_tree/import_node",
+            "ZIP archives are sequential write-once; use import_tree/import_node",
         ))
     }
 
     fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "TAR archives do not support in-place removal",
+            "ZIP archives do not support in-place removal",
         ))
     }
 
     fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "TAR archives do not support in-place rename",
+            "ZIP archives do not support in-place rename",
         ))
     }
 
@@ -196,7 +225,7 @@ impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
 
     fn begin_batch(&mut self) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "Use import_tree/import_node for sequential TAR creation",
+            "Use import_tree/import_node for sequential ZIP creation",
         ))
     }
 
@@ -218,7 +247,7 @@ impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = TarInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
@@ -233,7 +262,7 @@ impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = TarInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree(node) {
             Ok(()) => Ok(FsNodeCounts::default()),
             Err(e) => {
@@ -244,57 +273,47 @@ impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
     }
 }
 
-/// Modular [`FsDriver`] implementation for POSIX USTAR / GNU TAR archives.
-///
-/// Strictly validates USTAR magic and header checksum so unknown, zeroed, or
-/// unrelated volumes are never falsely identified as TAR.
+/// Modular [`FsDriver`] implementation for ZIP archives.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct TarFsDriver;
+pub struct ZipFsDriver;
 
-impl TarFsDriver {
+impl ZipFsDriver {
     pub const fn new() -> Self {
         Self
     }
 }
 
-impl FsDriver for TarFsDriver {
+impl FsDriver for ZipFsDriver {
     fn identifier(&self) -> &'static str {
-        "TAR"
+        "ZIP"
     }
 
-    fn probe(&self, io: &mut dyn RimRead, hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let header: UstarHeader = match io.read_struct(0) {
-            Ok(h) => h,
+    fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
+        let mut sig = [0u8; 4];
+        match io.read_at(0, &mut sig) {
+            Ok(()) => {}
             Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
             Err(e) => return Err(FsVfsError::IO(e)),
-        };
-
-        if header.is_zero() {
-            if hint.is_some_and(|h| h.eq_ignore_ascii_case("tar")) {
-                let mut trailer = [0u8; TAR_BLOCK_SIZE];
-                match io.read_at(TAR_BLOCK_SIZE as u64, &mut trailer) {
-                    Ok(()) if trailer.iter().all(|&b| b == 0) => return Ok(ProbeMatch::Matched),
-                    Ok(()) => return Ok(ProbeMatch::Corrupted("Invalid empty TAR trailer")),
-                    Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
-                    Err(e) => return Err(FsVfsError::IO(e)),
+        }
+        let has_pk_sig = &sig == b"PK\x03\x04" || &sig == b"PK\x05\x06" || &sig == b"PK\x07\x08";
+        match ZipMeta::from_io(io) {
+            Ok(_) => Ok(ProbeMatch::Matched),
+            Err(FsError::IO(RimIOError::OutOfBounds)) => {
+                if has_pk_sig {
+                    Ok(ProbeMatch::Corrupted("Truncated ZIP archive"))
+                } else {
+                    Ok(ProbeMatch::NoMatch)
                 }
             }
-            return Ok(ProbeMatch::NoMatch);
-        }
-
-        let is_ustar_magic = &header.magic == USTAR_MAGIC || &header.magic == b"ustar ";
-        let checksum_ok = header.calculate_checksum() as u64 == parse_octal(&header.checksum);
-
-        if is_ustar_magic {
-            if checksum_ok {
-                Ok(ProbeMatch::Matched)
-            } else {
-                Ok(ProbeMatch::Corrupted("TAR header checksum mismatch"))
+            Err(FsError::IO(e)) => Err(FsVfsError::IO(e)),
+            Err(FsError::Invalid(msg)) => {
+                if has_pk_sig {
+                    Ok(ProbeMatch::Corrupted(msg))
+                } else {
+                    Ok(ProbeMatch::NoMatch)
+                }
             }
-        } else if hint.is_some_and(|h| h.eq_ignore_ascii_case("tar")) && checksum_ok {
-            Ok(ProbeMatch::Matched)
-        } else {
-            Ok(ProbeMatch::NoMatch)
+            Err(_) => Ok(ProbeMatch::NoMatch),
         }
     }
 
@@ -303,7 +322,7 @@ impl FsDriver for TarFsDriver {
         io: Box<dyn RimRead + 'a>,
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        Ok(Box::new(TarVfs::open(io)?))
+        Ok(Box::new(ZipVfs::open(io)?))
     }
 
     fn open_mut<'a>(
@@ -312,15 +331,14 @@ impl FsDriver for TarFsDriver {
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
         Err(FsVfsError::Unsupported(
-            "TAR archives are sequential write-once; use TarVfs::new_mut for creation",
+            "ZIP archives are sequential write-once; use ZipVfs::new_mut for creation",
         ))
     }
 
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
-        let len = io.total_size().unwrap_or(0);
-        let meta = TarMeta::new(len, None)?;
-        let mut checker = TarChecker::new(io, &meta);
+        let meta = ZipMeta::from_io(io)?;
+        let mut checker = ZipChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

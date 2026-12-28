@@ -20,7 +20,6 @@ mod filesystem;
 mod formatter;
 mod injector;
 mod meta;
-mod resolver;
 pub mod types;
 pub(crate) mod utils;
 pub mod vfs;
@@ -32,7 +31,6 @@ pub mod traits {
     pub use super::formatter::FatFormatter;
     pub use super::injector::FatInjector;
     pub use super::meta::FatMeta;
-    pub use super::resolver::FatResolver;
     pub use super::vfs::{FatFsDriver, FatVfs};
 }
 

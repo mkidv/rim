@@ -22,7 +22,7 @@ use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsResolverError, FsResolverResult};
 use rimfs_core::normalize_fs_path;
-use rimfs_core::resolver::{FsTreeResolver, PathIndex, attr::FileAttributes, attr::NodeKind};
+use rimfs_core::resolver::{PathIndex, attr::FileAttributes, attr::NodeKind};
 use rimio::RimRead;
 use rimio::prelude::*;
 use time::OffsetDateTime;
@@ -65,19 +65,162 @@ pub struct IsoResolver<'a, IO: RimRead + ?Sized> {
     status: FsResolverResult<()>,
 }
 
-impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
-    pub fn new(io: &'a mut IO, meta: &'a IsoMeta) -> Self {
-        let mut resolver = Self {
-            io,
-            _meta: meta,
-            index: PathIndex::new(),
-            is_joliet: false,
-            status: Ok(()),
-        };
-        resolver.status = resolver.load_tree();
-        resolver
+pub(crate) fn el_torito_efi_boot_entry<IO: RimRead + ?Sized>(
+    io: &mut IO,
+) -> FsResolverResult<Option<ElToritoBootEntry>> {
+    let mut vd = [0u8; ISO_SECTOR_SIZE];
+    let mut lba: u64 = 16;
+    let mut catalog_lba = None;
+
+    loop {
+        if io.read_at(lba * ISO_SECTOR_SIZE as u64, &mut vd).is_err() {
+            break;
+        }
+        if &vd[1..6] != ISO_STANDARD_ID {
+            break;
+        }
+        let boot = IsoBootDescriptor::ref_from_bytes(&vd)
+            .map_err(|_| FsResolverError::Invalid("Invalid ISO boot descriptor"))?;
+        if boot.kind == VD_BOOT_RECORD && &boot.system_id == EL_TORITO_SYS_ID {
+            let cat = boot.catalog_lba.get();
+            if cat > 0 {
+                catalog_lba = Some(cat);
+                break;
+            }
+        } else if vd[0] == VD_TERMINATOR {
+            break;
+        }
+        lba += 1;
     }
 
+    let Some(cat_lba) = catalog_lba else {
+        return Ok(None);
+    };
+
+    let mut cat_buf = [0u8; ISO_SECTOR_SIZE];
+    io.read_at(checked_iso_offset(cat_lba)?, &mut cat_buf)?;
+
+    let validation = IsoBootValidationEntry::ref_from_bytes(&cat_buf[..32])
+        .map_err(|_| FsResolverError::Invalid("Invalid boot validation entry"))?;
+    if validation.header_id != 1 || validation.key != [0x55, 0xAA] {
+        return Ok(None);
+    }
+
+    let val_platform = validation.platform_id;
+
+    // 1. Check if Initial Entry (offset 32..64) is an EFI boot image
+    let initial = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[32..64])
+        .map_err(|_| FsResolverError::Invalid("Invalid initial boot entry"))?;
+    let init_bootable = initial.boot_indicator == 0x88;
+    let init_sectors_512 = initial.sector_count.get();
+    let init_lba = initial.image_lba.get();
+
+    if init_bootable && init_lba > 0 && val_platform == 0xEF {
+        let size = if init_sectors_512 > 0 {
+            init_sectors_512 as u64 * 512
+        } else {
+            1440 * 1024
+        };
+        return Ok(Some(ElToritoBootEntry {
+            platform_id: 0xEF,
+            lba: init_lba,
+            sector_count_512: init_sectors_512,
+            size_bytes: size,
+        }));
+    }
+
+    // 2. Scan section headers starting at offset 64
+    let mut off = 64;
+    while off + 32 <= cat_buf.len() {
+        let section = IsoBootSectionHeader::ref_from_bytes(&cat_buf[off..off + 32])
+            .map_err(|_| FsResolverError::Invalid("Invalid boot section header"))?;
+        let header_indicator = section.indicator;
+        if header_indicator != 0x90 && header_indicator != 0x91 {
+            break;
+        }
+        let platform_id = section.platform_id;
+        let entries_count = section.entry_count.get() as usize;
+        off += 32;
+
+        for _ in 0..entries_count.max(1) {
+            if off + 32 > cat_buf.len() {
+                break;
+            }
+            let entry = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[off..off + 32])
+                .map_err(|_| FsResolverError::Invalid("Invalid catalog boot entry"))?;
+            let boot_ind = entry.boot_indicator;
+            let sec_cnt_512 = entry.sector_count.get();
+            let boot_lba = entry.image_lba.get();
+
+            if boot_ind == 0x88 && boot_lba > 0 && platform_id == 0xEF {
+                let size = if sec_cnt_512 > 0 {
+                    sec_cnt_512 as u64 * 512
+                } else {
+                    1440 * 1024
+                };
+                return Ok(Some(ElToritoBootEntry {
+                    platform_id,
+                    lba: boot_lba,
+                    sector_count_512: sec_cnt_512,
+                    size_bytes: size,
+                }));
+            }
+
+            off += 32;
+        }
+
+        if header_indicator == 0x91 {
+            break;
+        }
+    }
+
+    // 3. Fallback: if initial entry was bootable and no explicit EFI section was found
+    if init_bootable && init_lba > 0 {
+        let size = if init_sectors_512 > 0 {
+            init_sectors_512 as u64 * 512
+        } else {
+            1440 * 1024
+        };
+        return Ok(Some(ElToritoBootEntry {
+            platform_id: val_platform,
+            lba: init_lba,
+            sector_count_512: init_sectors_512,
+            size_bytes: size,
+        }));
+    }
+
+    Ok(None)
+}
+
+pub(crate) fn open_el_torito_efi_image<IO: RimRead + ?Sized>(
+    io: &mut IO,
+) -> FsResolverResult<Option<Box<dyn RimRead + '_>>> {
+    if let Some(entry) = el_torito_efi_boot_entry(io)? {
+        let phys_off = checked_iso_offset(entry.lba)?;
+        let mut size_bytes = entry.size_bytes;
+
+        // Determine actual FAT image size if BPB is valid
+        let mut bpb = [0u8; 512];
+        if io.read_at(phys_off, &mut bpb).is_ok() && bpb[510] == 0x55 && bpb[511] == 0xAA {
+            let (header, _) = rimfs_fat::types::FatCommonBpb::ref_from_prefix(&bpb)
+                .map_err(|_| FsResolverError::Invalid("Invalid boot image BPB"))?;
+            let bps = header.bytes_per_sector.get() as u64;
+            let s16 = header.total_sectors_16.get() as u64;
+            let s32 = header.total_sectors_32.get() as u64;
+            let total_secs = if s16 != 0 { s16 } else { s32 };
+            if bps >= 512 && total_secs > 0 {
+                size_bytes = total_secs * bps;
+            }
+        }
+
+        let stream = ExtentRimRead::from_contiguous(io, phys_off, size_bytes);
+        Ok(Some(Box::new(stream)))
+    } else {
+        Ok(None)
+    }
+}
+
+impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
     pub fn try_new(io: &'a mut IO, meta: &'a IsoMeta) -> FsResolverResult<Self> {
         let mut resolver = Self {
             io,
@@ -90,182 +233,22 @@ impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
         Ok(resolver)
     }
 
-    /// Locates the EFI boot entry in the El Torito Boot Catalog if present.
-    pub fn el_torito_efi_boot_entry(&mut self) -> FsResolverResult<Option<ElToritoBootEntry>> {
-        let mut vd = [0u8; ISO_SECTOR_SIZE];
-        let mut lba: u64 = 16;
-        let mut catalog_lba = None;
-
-        loop {
-            if self
-                .io
-                .read_at(lba * ISO_SECTOR_SIZE as u64, &mut vd)
-                .is_err()
-            {
-                break;
-            }
-            if &vd[1..6] != ISO_STANDARD_ID {
-                break;
-            }
-            let boot = IsoBootDescriptor::ref_from_bytes(&vd)
-                .map_err(|_| FsResolverError::Invalid("Invalid ISO boot descriptor"))?;
-            if boot.kind == VD_BOOT_RECORD && &boot.system_id == EL_TORITO_SYS_ID {
-                let cat = boot.catalog_lba.get();
-                if cat > 0 {
-                    catalog_lba = Some(cat);
-                    break;
-                }
-            } else if vd[0] == VD_TERMINATOR {
-                break;
-            }
-            lba += 1;
-        }
-
-        let Some(cat_lba) = catalog_lba else {
-            return Ok(None);
-        };
-
-        let mut cat_buf = [0u8; ISO_SECTOR_SIZE];
-        self.io
-            .read_at(checked_iso_offset(cat_lba)?, &mut cat_buf)?;
-
-        let validation = IsoBootValidationEntry::ref_from_bytes(&cat_buf[..32])
-            .map_err(|_| FsResolverError::Invalid("Invalid boot validation entry"))?;
-        if validation.header_id != 1 || validation.key != [0x55, 0xAA] {
-            return Ok(None);
-        }
-
-        let val_platform = validation.platform_id;
-
-        // 1. Check if Initial Entry (offset 32..64) is an EFI boot image
-        let initial = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[32..64])
-            .map_err(|_| FsResolverError::Invalid("Invalid initial boot entry"))?;
-        let init_bootable = initial.boot_indicator == 0x88;
-        let init_sectors_512 = initial.sector_count.get();
-        let init_lba = initial.image_lba.get();
-
-        if init_bootable && init_lba > 0 && val_platform == 0xEF {
-            let size = if init_sectors_512 > 0 {
-                init_sectors_512 as u64 * 512
-            } else {
-                1440 * 1024
-            };
-            return Ok(Some(ElToritoBootEntry {
-                platform_id: 0xEF,
-                lba: init_lba,
-                sector_count_512: init_sectors_512,
-                size_bytes: size,
-            }));
-        }
-
-        // 2. Scan section headers starting at offset 64
-        let mut off = 64;
-        while off + 32 <= cat_buf.len() {
-            let section = IsoBootSectionHeader::ref_from_bytes(&cat_buf[off..off + 32])
-                .map_err(|_| FsResolverError::Invalid("Invalid boot section header"))?;
-            let header_indicator = section.indicator;
-            if header_indicator != 0x90 && header_indicator != 0x91 {
-                break;
-            }
-            let platform_id = section.platform_id;
-            let entries_count = section.entry_count.get() as usize;
-            off += 32;
-
-            for _ in 0..entries_count.max(1) {
-                if off + 32 > cat_buf.len() {
-                    break;
-                }
-                let entry = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[off..off + 32])
-                    .map_err(|_| FsResolverError::Invalid("Invalid catalog boot entry"))?;
-                let boot_ind = entry.boot_indicator;
-                let sec_cnt_512 = entry.sector_count.get();
-                let boot_lba = entry.image_lba.get();
-
-                if boot_ind == 0x88 && boot_lba > 0 && platform_id == 0xEF {
-                    let size = if sec_cnt_512 > 0 {
-                        sec_cnt_512 as u64 * 512
-                    } else {
-                        1440 * 1024
-                    };
-                    return Ok(Some(ElToritoBootEntry {
-                        platform_id,
-                        lba: boot_lba,
-                        sector_count_512: sec_cnt_512,
-                        size_bytes: size,
-                    }));
-                }
-
-                off += 32;
-            }
-
-            if header_indicator == 0x91 {
-                break;
-            }
-        }
-
-        // 3. Fallback: if initial entry was bootable and no explicit EFI section was found, check if initial entry works
-        if init_bootable && init_lba > 0 {
-            let size = if init_sectors_512 > 0 {
-                init_sectors_512 as u64 * 512
-            } else {
-                1440 * 1024
-            };
-            return Ok(Some(ElToritoBootEntry {
-                platform_id: val_platform,
-                lba: init_lba,
-                sector_count_512: init_sectors_512,
-                size_bytes: size,
-            }));
-        }
-
-        Ok(None)
-    }
-
-    /// Locates the EFI boot entry in the El Torito Boot Catalog if present.
-    pub fn efi_boot_entry(&mut self) -> FsResolverResult<Option<ElToritoBootEntry>> {
-        self.el_torito_efi_boot_entry()
-    }
-
-    /// Opens the EFI El Torito boot image as a lazy streaming `RimRead` without whole-image memory allocation.
-    pub fn open_el_torito_efi_image<'b>(
-        &'b mut self,
-    ) -> FsResolverResult<Option<Box<dyn RimRead + 'b>>> {
-        if let Some(entry) = self.el_torito_efi_boot_entry()? {
-            let phys_off = checked_iso_offset(entry.lba)?;
-            let mut size_bytes = entry.size_bytes;
-
-            // Determine actual FAT image size if BPB is valid
-            let mut bpb = [0u8; 512];
-            if self.io.read_at(phys_off, &mut bpb).is_ok() && bpb[510] == 0x55 && bpb[511] == 0xAA {
-                let (header, _) = rimfs_fat::types::FatCommonBpb::ref_from_prefix(&bpb)
-                    .map_err(|_| FsResolverError::Invalid("Invalid boot image BPB"))?;
-                let bps = header.bytes_per_sector.get() as u64;
-                let s16 = header.total_sectors_16.get() as u64;
-                let s32 = header.total_sectors_32.get() as u64;
-                let total_secs = if s16 != 0 { s16 } else { s32 };
-                if bps >= 512 && total_secs > 0 {
-                    size_bytes = total_secs * bps;
-                }
-            }
-
-            let stream = ExtentRimRead::from_contiguous(&mut *self.io, phys_off, size_bytes);
-            Ok(Some(Box::new(stream)))
-        } else {
-            Ok(None)
+    pub(crate) fn from_index(
+        io: &'a mut IO,
+        meta: &'a IsoMeta,
+        index: PathIndex<IsoResolvedEntry>,
+    ) -> Self {
+        Self {
+            io,
+            _meta: meta,
+            index,
+            is_joliet: false,
+            status: Ok(()),
         }
     }
 
-    /// Opens a boot image from an El Torito descriptor as a lazy streaming `RimRead`.
-    pub fn open_boot_image<'b>(
-        &'b mut self,
-        entry: ElToritoBootEntry,
-    ) -> FsResolverResult<Box<dyn RimRead + 'b>> {
-        let phys_off = checked_iso_offset(entry.lba)?;
-        Ok(Box::new(ExtentRimRead::from_contiguous(
-            &mut *self.io,
-            phys_off,
-            entry.size_bytes,
-        )))
+    pub(crate) fn into_index(self) -> PathIndex<IsoResolvedEntry> {
+        self.index
     }
 
     /// Loads the directory tree starting from PVD or Joliet SVD.
@@ -466,15 +449,8 @@ impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for IsoResolver<'a, IO> {
-    fn exists(&mut self, path: &str) -> bool {
-        if self.status.is_err() {
-            return false;
-        }
-        self.index.contains_path(path)
-    }
-
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         self.status?;
         let clean = normalize_fs_path(path);
         let trimmed = clean.trim_end_matches('/');
@@ -487,28 +463,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for IsoResolver<'a, IO> {
         Ok(self.index.children(trimmed).unwrap_or_default())
     }
 
-    fn open_file<'b>(&'b mut self, path: &str) -> FsResolverResult<Box<dyn RimRead + 'b>> {
-        self.status?;
-        let clean = normalize_fs_path(path);
-        let entry = self
-            .index
-            .get(clean)
-            .cloned()
-            .ok_or(FsResolverError::NotFound)?;
-
-        if entry.is_dir {
-            return Err(FsResolverError::Invalid("Path is a directory"));
-        }
-
-        let phys_offset = checked_iso_offset(entry.lba)?;
-        Ok(Box::new(ExtentRimRead::from_contiguous(
-            &mut *self.io,
-            phys_offset,
-            entry.size,
-        )))
-    }
-
-    fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
+    pub(crate) fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
         self.status?;
         let clean = normalize_fs_path(path);
         let entry = self
@@ -526,7 +481,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for IsoResolver<'a, IO> {
             .ok_or(FsResolverError::Invalid("No symlink target found"))
     }
 
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
+    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
         self.status?;
         let clean = normalize_fs_path(path);
         let trimmed = clean.trim_end_matches('/');

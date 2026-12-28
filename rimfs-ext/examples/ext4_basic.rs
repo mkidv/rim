@@ -36,9 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut resolve_io = IOCounter::with_align(check_io.into_inner(), align);
     let t = Instant::now();
-    let mut resolver = ExtResolver::new(&mut resolve_io, &meta);
-    assert_eq!(resolver.read_file("hello.txt")?, b"hello from EXT4\n");
-    assert_eq!(resolver.read_link("hello.link")?, "hello.txt");
+    let mut vfs = ExtVfs::new(&mut resolve_io, meta.clone());
+    assert_eq!(vfs.read_file("hello.txt")?, b"hello from EXT4\n");
+    assert_eq!(vfs.read_link("hello.link")?, "hello.txt");
     let resolve = (t.elapsed(), resolve_io.snapshot());
 
     println!("EXT4 example completed in {:?}", total.elapsed());

@@ -14,7 +14,6 @@ mod filesystem;
 mod formatter;
 mod injector;
 mod meta;
-mod resolver;
 pub mod types;
 pub mod vfs;
 
@@ -23,7 +22,6 @@ pub use filesystem::Tar;
 pub use formatter::TarFormatter;
 pub use injector::TarInjector;
 pub use meta::TarMeta;
-pub use resolver::TarResolver;
 pub use types::{TAR_BLOCK_SIZE, TarEntry, TarHandle};
 pub use vfs::{TarFsDriver, TarVfs};
 
@@ -32,8 +30,8 @@ pub mod traits {
     pub use super::formatter::TarFormatter;
     pub use super::injector::TarInjector;
     pub use super::meta::TarMeta;
-    pub use super::resolver::TarResolver;
     pub use super::types::{TAR_BLOCK_SIZE, TarHandle};
+    pub use super::vfs::{TarFsDriver, TarVfs};
 }
 
 pub mod prelude {

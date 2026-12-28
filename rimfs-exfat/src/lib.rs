@@ -21,7 +21,6 @@ mod filesystem;
 mod formatter;
 mod injector;
 mod meta;
-mod resolver;
 pub mod types;
 mod upcase;
 #[allow(dead_code)]
@@ -35,7 +34,6 @@ pub mod traits {
     pub use super::formatter::ExFatFormatter;
     pub use super::injector::ExFatInjector;
     pub use super::meta::ExFatMeta;
-    pub use super::resolver::ExFatResolver;
     pub use super::vfs::{ExFatFsDriver, ExFatVfs};
 }
 

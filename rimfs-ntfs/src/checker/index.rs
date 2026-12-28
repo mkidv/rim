@@ -15,7 +15,7 @@ use crate::types::NtfsAttributeType;
 /// Validates structural index integrity ($INDEX_ROOT, $INDEX_ALLOCATION, $BITMAP, child VCNs) of a directory.
 pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
     meta: &NtfsMeta,
-    resolver: &mut crate::resolver::NtfsResolver<IO>,
+    resolver: &mut crate::vfs::read_ops::NtfsResolver<IO>,
     mft_num: u64,
     dir_name: &str,
     rep: &mut VerifyReport,

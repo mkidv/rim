@@ -62,7 +62,7 @@ impl<'a, IO: RimRead + ?Sized> NtfsChecker<'a, IO> {
         dir_name: &str,
         rep: &mut VerifyReport,
     ) -> FsCheckerResult<()> {
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+        let mut resolver = crate::vfs::read_ops::NtfsResolver::new(self.io, self.meta);
         index::check_dir_index_with_resolver(self.meta, &mut resolver, mft_num, dir_name, rep)
     }
 }
@@ -318,7 +318,7 @@ impl<'a, IO: RimRead + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         }
 
         // Validate $UpCase stream
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+        let mut resolver = crate::vfs::read_ops::NtfsResolver::new(self.io, self.meta);
         match resolver.read_file_stream(MFT_RECORD_UPCASE, None) {
             Ok(upcase_bytes) => {
                 if upcase_bytes.len() == 131072 {
@@ -398,7 +398,7 @@ impl<'a, IO: RimRead + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         // 1. Scan records 0..16 to collect non-resident runs
         let mut runs_to_check = alloc::vec::Vec::new();
         {
-            let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+            let mut resolver = crate::vfs::read_ops::NtfsResolver::new(self.io, self.meta);
             for rec_num in 0..16 {
                 if let Ok(rec) = resolver.read_mft_record(rec_num) {
                     let view = match crate::view::mft_view::MftRecordView::new(&rec) {
@@ -452,7 +452,7 @@ impl<'a, IO: RimRead + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         _opt: &Self::Options,
         rep: &mut VerifyReport,
     ) -> FsCheckerResult<()> {
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+        let mut resolver = crate::vfs::read_ops::NtfsResolver::new(self.io, self.meta);
         let mut queue = vec![MFT_RECORD_ROOT];
         let mut visited = alloc::vec::Vec::new();
         let mut total_entries = 0usize;

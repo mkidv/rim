@@ -2,7 +2,7 @@
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rimfs::{
-    FsFormatter, FsTreeInjector, FsTreeResolver,
+    FsFormatter, FsTreeInjector, FsVfs,
     core::resolver::{attr::FileAttributes, node::FsNode},
     exfat::*,
     ext::*,
@@ -302,9 +302,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = FatResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = FatVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );
@@ -327,9 +326,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = ExFatResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = ExFatVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );
@@ -352,9 +350,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = ExtResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = ExtVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );
@@ -377,9 +374,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = NtfsResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = NtfsVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     // NTFS root index includes 13 system files ($MFT, $LogFile, etc.)
                     assert_eq!(node.counts().files, NUM_FILES + 13);
                 },
@@ -403,9 +399,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = TarResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = TarVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );
@@ -428,9 +423,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = ZipResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = ZipVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );
@@ -453,9 +447,8 @@ fn bench_resolve_tree_all_engines(c: &mut Criterion) {
             b.iter_with_setup(
                 || disk.clone(),
                 |mut local_disk| {
-                    let mut io = MemRimIO::new(&mut local_disk);
-                    let mut resolver = IsoResolver::new(&mut io, &meta);
-                    let node = resolver.resolve_tree("/*").unwrap();
+                    let mut vfs = IsoVfs::new(MemRimIO::new(&mut local_disk), meta.clone());
+                    let node = vfs.resolve_tree("/*").unwrap();
                     assert_eq!(node.counts().files, NUM_FILES);
                 },
             );

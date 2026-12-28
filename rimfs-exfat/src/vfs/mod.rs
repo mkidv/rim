@@ -3,6 +3,7 @@
 //! exFAT Virtual Filesystem (`ExFatVfs<IO>`) and modular registry driver (`ExFatFsDriver`).
 
 mod mut_ops;
+pub(crate) mod read_ops;
 #[cfg(test)]
 mod tests;
 
@@ -20,14 +21,14 @@ use crate::core::checker::VerifyReport;
 use crate::core::cursor::ClusterCursor;
 use crate::core::errors::FsError;
 use crate::core::meta::FsMeta;
-use crate::core::resolver::{FileAttributes, FsTreeResolver};
+use crate::core::resolver::FileAttributes;
 use crate::core::vfs::{
     FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExFatMeta;
-use crate::resolver::ExFatResolver;
 use crate::upcase::UpcaseHandle;
+use read_ops::ExFatResolver;
 
 #[derive(Debug)]
 struct PendingDir {

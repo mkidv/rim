@@ -3,6 +3,7 @@
 //! Unified FAT Virtual Filesystem (`FatVfs<IO>`) and modular registry driver (`FatFsDriver`).
 
 mod mut_ops;
+pub(crate) mod read_ops;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
@@ -26,8 +27,8 @@ use crate::core::vfs::{
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::FatMeta;
-use crate::resolver::{find_in_dir, read_dir_entries as raw_read_dir_entries};
 use crate::types::{FatEntries, FatVbr};
+use read_ops::{find_in_dir, read_dir_entries as raw_read_dir_entries};
 
 /// Cached directory context on the active batch stack.
 #[derive(Debug)]

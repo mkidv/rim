@@ -6,7 +6,7 @@
 use ::alloc::vec::Vec;
 
 pub use crate::errors::{FsInjectorError, FsInjectorResult};
-pub use crate::resolver::{FsNode, FsTreeResolver};
+pub use crate::resolver::FsNode;
 
 use crate::{
     allocator::FsHandle,
@@ -380,132 +380,6 @@ pub trait FsTreeInjector<Handle: FsHandle> {
                 }
                 _ => {
                     return Err(FsInjectorError::Unsupported("Unsupported VFS entry kind"));
-                }
-            }
-
-            Ok(counts)
-        })();
-        if result.is_err() {
-            self.operation_failed();
-        }
-        result
-    }
-
-    /// Injects a resolver tree without first materializing file payloads into `FsNode`s.
-    #[must_use = "injection result must be checked for errors"]
-    fn inject_tree_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.check_active()?;
-        let result = (|| {
-            let root_attr = if is_wildcard(path) {
-                FileAttributes::new_dir()
-            } else {
-                resolver.read_attributes(path)?
-            };
-            self.set_root_context(&root_attr)?;
-            let counts = self.inject_from_resolver(resolver, path, true)?;
-            self.flush()?;
-            Ok(counts)
-        })();
-        if result.is_err() {
-            self.operation_failed();
-        }
-        result
-    }
-
-    /// Injects one resolver entry without recursing into subdirectories.
-    #[must_use = "injection result must be checked for errors"]
-    fn inject_entry_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.check_active()?;
-        let result = (|| {
-            let root_attr = if is_wildcard(path) {
-                FileAttributes::new_dir()
-            } else {
-                resolver.read_attributes(path)?
-            };
-            self.set_root_context(&root_attr)?;
-            let counts = self.inject_from_resolver(resolver, path, false)?;
-            self.flush()?;
-            Ok(counts)
-        })();
-        if result.is_err() {
-            self.operation_failed();
-        }
-        result
-    }
-
-    /// Recursive resolver injection helper.
-    ///
-    /// At most one source file stream is alive at a time.
-    fn inject_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-        recurse: bool,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.check_active()?;
-        let result = (|| {
-            if is_wildcard(path) {
-                let base_path = strip_wildcard(path);
-                let mut counts = FsNodeCounts::default();
-                for entry in resolver.read_dir(base_path)? {
-                    let entry_path = join_paths(base_path, &entry);
-                    let child_counts = self.inject_from_resolver(resolver, &entry_path, recurse)?;
-                    counts.dirs += child_counts.dirs;
-                    counts.files += child_counts.files;
-                    counts.symlinks += child_counts.symlinks;
-                    counts.bytes += child_counts.bytes;
-                }
-                self.flush_current()?;
-                return Ok(counts);
-            }
-
-            let attr = resolver.read_attributes(path)?;
-            let name = extract_name_from_path(path);
-            let mut counts = FsNodeCounts::default();
-
-            match attr.kind {
-                NodeKind::Directory => {
-                    counts.dirs += 1;
-                    if !name.is_empty() {
-                        self.write_dir(name, &attr)?;
-                    }
-                    if recurse {
-                        for entry in resolver.read_dir(path)? {
-                            let entry_path = join_paths(path, &entry);
-                            let child_counts =
-                                self.inject_from_resolver(resolver, &entry_path, recurse)?;
-                            counts.dirs += child_counts.dirs;
-                            counts.files += child_counts.files;
-                            counts.symlinks += child_counts.symlinks;
-                            counts.bytes += child_counts.bytes;
-                        }
-                    }
-                    self.flush_current()?;
-                }
-                NodeKind::Regular => {
-                    let mut source = resolver.open_file(path)?;
-                    let size = source.total_size().map_err(FsInjectorError::IO)?;
-                    self.write_file(name, source.as_mut(), size, &attr)?;
-                    counts.files += 1;
-                    counts.bytes += size;
-                }
-                NodeKind::Symlink => {
-                    let target = resolver.read_link(path)?;
-                    self.write_symlink(name, &target, &attr)?;
-                    counts.symlinks += 1;
-                }
-                _ => {
-                    return Err(FsInjectorError::Unsupported(
-                        "Unsupported resolver entry kind",
-                    ));
                 }
             }
 

@@ -11,7 +11,6 @@ use rimcli::copy::{
 
 use rimfs::core::formatter::FsFormatter;
 use rimfs::core::injector::FsTreeInjector;
-use rimfs::core::resolver::FsTreeResolver;
 use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::resolver::node::FsNode;
 use rimfs::core::vfs::{FsVfs, FsVfsMut, StdVfs};
@@ -223,77 +222,77 @@ fn verify_fs_contents(kind: FsKind, bytes: &mut [u8]) {
     match kind {
         FsKind::Fat => {
             let meta = fat::FatMeta::from_io(&mut io).unwrap();
-            let mut resolver = fat::FatResolver::new(&mut io, &meta);
+            let mut vfs = fat::FatVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
             assert_eq!(
-                resolver.read_file("sub/nested.txt").unwrap(),
+                vfs.read_file("sub/nested.txt").unwrap(),
                 b"Nested payload content"
             );
-            assert_eq!(resolver.read_file("sub/deep/data.bin").unwrap().len(), 8192);
+            assert_eq!(vfs.read_file("sub/deep/data.bin").unwrap().len(), 8192);
         }
         FsKind::ExFat => {
             let meta = exfat::ExFatMeta::from_io(&mut io).unwrap();
-            let mut resolver = exfat::ExFatResolver::new(&mut io, &meta);
+            let mut vfs = exfat::ExFatVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
             assert_eq!(
-                resolver.read_file("sub/nested.txt").unwrap(),
+                vfs.read_file("sub/nested.txt").unwrap(),
                 b"Nested payload content"
             );
-            assert_eq!(resolver.read_file("sub/deep/data.bin").unwrap().len(), 8192);
+            assert_eq!(vfs.read_file("sub/deep/data.bin").unwrap().len(), 8192);
         }
         FsKind::Ext => {
             let meta = ext::ExtMeta::from_io(&mut io).unwrap();
-            let mut resolver = ext::ExtResolver::new(&mut io, &meta);
+            let mut vfs = ext::ExtVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
             assert_eq!(
-                resolver.read_file("sub/nested.txt").unwrap(),
+                vfs.read_file("sub/nested.txt").unwrap(),
                 b"Nested payload content"
             );
-            assert_eq!(resolver.read_file("sub/deep/data.bin").unwrap().len(), 8192);
+            assert_eq!(vfs.read_file("sub/deep/data.bin").unwrap().len(), 8192);
         }
         FsKind::Ntfs => {
             let meta = ntfs::NtfsMeta::from_io(&mut io).unwrap();
-            let mut resolver = ntfs::NtfsResolver::new(&mut io, &meta);
+            let mut vfs = ntfs::NtfsVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
             assert_eq!(
-                resolver.read_file("sub/nested.txt").unwrap(),
+                vfs.read_file("sub/nested.txt").unwrap(),
                 b"Nested payload content"
             );
-            assert_eq!(resolver.read_file("sub/deep/data.bin").unwrap().len(), 8192);
+            assert_eq!(vfs.read_file("sub/deep/data.bin").unwrap().len(), 8192);
         }
         FsKind::Tar => {
             let meta = tar::TarMeta::new(bytes_len, Some("VERIFY")).unwrap();
-            let mut resolver = tar::TarResolver::new(&mut io, &meta);
+            let mut vfs = tar::TarVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
         }
         FsKind::Zip => {
             let meta = zip::ZipMeta::new(bytes_len, Some("VERIFY")).unwrap();
-            let mut resolver = zip::ZipResolver::new(&mut io, &meta);
+            let mut vfs = zip::ZipVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
         }
         FsKind::Iso => {
             let meta = iso::IsoMeta::new(bytes_len, Some("VERIFY")).unwrap();
-            let mut resolver = iso::IsoResolver::new(&mut io, &meta);
+            let mut vfs = iso::IsoVfs::new(&mut io, meta);
             assert_eq!(
-                resolver.read_file("hello.txt").unwrap(),
+                vfs.read_file("hello.txt").unwrap(),
                 b"Hello universal copy engine!\n"
             );
         }

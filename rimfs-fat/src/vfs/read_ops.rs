@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! FAT directory tree and cluster chain resolver.
+//! FAT directory entry scanning helpers used by `FatVfs`.
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use rimio::{RimRead, RimReadExt};
 
@@ -12,111 +12,6 @@ pub use crate::core::resolver::*;
 
 use crate::core::FsCursorError;
 use crate::{attr::*, constant::*, meta::*, types::*};
-
-pub struct FatResolver<'a, IO: RimRead + ?Sized> {
-    io: &'a mut IO,
-    meta: &'a FatMeta,
-}
-
-impl<'a, IO: RimRead + ?Sized> FatResolver<'a, IO> {
-    pub fn new(io: &'a mut IO, meta: &'a FatMeta) -> Self {
-        Self { io, meta }
-    }
-
-    pub fn resolve_entry_info(&mut self, path: &str) -> FsResolverResult<(bool, u32, usize)> {
-        match crate::core::resolver::walker::walk_path(self, path)? {
-            Some(entry) => Ok((entry.is_dir(), entry.first_cluster(), entry.size())),
-            None => Ok((true, self.meta.root_unit(), 0)),
-        }
-    }
-}
-
-use crate::core::resolver::walker::WalkerDataSource;
-
-impl<'a, IO: RimRead + ?Sized> WalkerDataSource for FatResolver<'a, IO> {
-    type Entry = FatEntries;
-    type NodeId = u32;
-
-    fn root_node(&self) -> Self::NodeId {
-        self.meta.root_unit()
-    }
-
-    fn find_entry(
-        &mut self,
-        dir_cluster: Self::NodeId,
-        name: &str,
-    ) -> FsResolverResult<Option<Self::Entry>> {
-        find_in_dir(self.io, self.meta, dir_cluster, name)
-    }
-
-    fn is_dir(&self, entry: &Self::Entry) -> bool {
-        entry.is_dir()
-    }
-
-    fn entry_node(&self, entry: &Self::Entry) -> Self::NodeId {
-        entry.first_cluster()
-    }
-}
-
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for FatResolver<'a, IO> {
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
-        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
-        crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
-
-        let entries = read_dir_entries(self.io, self.meta, cluster)?;
-        let entries_string = entries
-            .into_iter()
-            .map(|entry| entry.name())
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(entries_string)
-    }
-
-    fn open_file<'c>(
-        &'c mut self,
-        path: &str,
-    ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
-        let (is_dir, first_cluster, size) = self.resolve_entry_info(path)?;
-        crate::ensure!(!is_dir, FsResolverError::Invalid("Not a file"));
-        if size == 0 {
-            return Ok(alloc::boxed::Box::new(rimio::SliceRimIO::new(&[])));
-        }
-
-        let cs = self.meta.unit_size();
-        let mut extents = Vec::new();
-        let mut logical_offset = 0u64;
-        let total_size = size as u64;
-
-        let mut cur = ClusterCursor::new_safe(self.meta, first_cluster);
-        cur.for_each_run(self.io, |_io, start, len| {
-            if logical_offset >= total_size {
-                return Ok(());
-            }
-            let phys_offset = self.meta.unit_offset(start);
-            let run_bytes = (len as u64) * cs;
-            let extent_len = core::cmp::min(run_bytes, total_size - logical_offset);
-            extents.push(rimio::extent::IoExtent {
-                logical_offset,
-                source_offset: Some(phys_offset),
-                len: extent_len,
-            });
-            logical_offset += extent_len;
-            Ok(())
-        })?;
-
-        Ok(alloc::boxed::Box::new(rimio::extent::ExtentRimRead::new(
-            &mut *self.io,
-            extents,
-            total_size,
-        )))
-    }
-
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
-        match crate::core::resolver::walker::walk_path(self, path)? {
-            Some(entry) => Ok(entry.attr()),
-            None => Ok(FileAttributes::new_dir()),
-        }
-    }
-}
 
 pub(crate) fn read_dir_entries<IO: RimRead + ?Sized>(
     io: &mut IO,

@@ -129,7 +129,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjectorBackend for ExtInjector<'a, IO> {
         let root_inode = EXT_ROOT_INODE;
         let block_size = self.meta.block_size as usize;
         let (mapping, root_size) = {
-            let mut resolver = crate::resolver::ExtResolver::new(self.io, self.meta);
+            let mut resolver = crate::vfs::read_ops::ExtResolver::new(self.io, self.meta);
             let inode = resolver.read_inode(root_inode)?;
             let (header, _) = crate::types::ExtInodeHeader::ref_from_prefix(&inode)
                 .map_err(|_| FsInjectorError::Invalid("Truncated root inode"))?;
@@ -658,11 +658,12 @@ mod tests {
     use alloc::string::ToString;
 
     use crate::checker::ExtChecker;
-    use crate::core::traits::{FsFormatter, FsTreeResolver};
+    use crate::core::traits::FsFormatter;
+    use crate::core::vfs::FsVfs;
     use crate::formatter::ExtFormatter;
     use crate::meta::ExtFeatureSet;
     use crate::prelude::*;
-    use crate::resolver::ExtResolver;
+    use crate::vfs::ExtVfs;
     use rimfs_core::testing::{
         ExpectedFile, ExpectedLink, assert_files, assert_no_errors, assert_symlinks, file_with_attr,
     };
@@ -700,7 +701,7 @@ mod tests {
         let mut checker = ExtChecker::new(&mut io, &meta);
         checker.fast_check().expect("check failed");
 
-        let mut resolver = ExtResolver::new(&mut io, &meta);
+        let mut resolver = ExtVfs::new(&mut io, meta.clone());
         assert_files(
             &mut resolver,
             &[
@@ -758,8 +759,8 @@ mod tests {
 
         injector.inject_tree(&mut tree).unwrap();
 
-        let mut resolver = ExtResolver::new(&mut io, &meta);
-        let read_attr = resolver.read_attributes("/private").unwrap();
+        let mut resolver = ExtVfs::new(&mut io, meta.clone());
+        let read_attr = resolver.stat("/private").unwrap().attr;
 
         assert_eq!(
             read_attr.mode,
@@ -856,7 +857,7 @@ mod tests {
         let report = checker.check_all().unwrap();
         assert_no_errors(&report);
 
-        let mut resolver = ExtResolver::new(&mut io, &meta);
+        let mut resolver = ExtVfs::new(&mut io, meta.clone());
         assert_symlinks(
             &mut resolver,
             &[
@@ -875,16 +876,16 @@ mod tests {
             ],
         );
 
-        let setuid_read = resolver.read_attributes("/setuid-demo").unwrap();
+        let setuid_read = resolver.stat("/setuid-demo").unwrap().attr;
         assert_eq!(setuid_read.mode, Some(0o4755));
 
-        let setgid_read = resolver.read_attributes("/setgid-dir").unwrap();
+        let setgid_read = resolver.stat("/setgid-dir").unwrap().attr;
         assert_eq!(setgid_read.mode, Some(0o2775));
 
-        let tmp_read = resolver.read_attributes("/tmp-like").unwrap();
+        let tmp_read = resolver.stat("/tmp-like").unwrap().attr;
         assert_eq!(tmp_read.mode, Some(0o1777));
 
-        let no_access_read = resolver.read_attributes("/no-access").unwrap();
+        let no_access_read = resolver.stat("/no-access").unwrap().attr;
         assert_eq!(no_access_read.mode, Some(0o0000));
     }
 
@@ -923,14 +924,14 @@ mod tests {
 
         injector.inject_tree(&mut tree).unwrap();
 
-        let mut resolver = ExtResolver::new(&mut io, &meta);
+        let mut resolver = ExtVfs::new(&mut io, meta.clone());
 
-        let file_attr = resolver.read_attributes("/app.bin").unwrap();
+        let file_attr = resolver.stat("/app.bin").unwrap().attr;
         assert_eq!(file_attr.uid, Some(70000));
         assert_eq!(file_attr.gid, Some(80000));
         assert_eq!(file_attr.mode, Some(0o640));
 
-        let link_attr = resolver.read_attributes("/app.link").unwrap();
+        let link_attr = resolver.stat("/app.link").unwrap().attr;
         assert_eq!(link_attr.uid, Some(90000));
         assert_eq!(link_attr.gid, Some(95000));
         assert_symlinks(
@@ -989,7 +990,7 @@ mod tests {
             let report = checker.check_all().unwrap();
             assert_no_errors(&report);
 
-            let mut resolver = ExtResolver::new(&mut io, &meta);
+            let mut resolver = ExtVfs::new(&mut io, meta.clone());
             assert_symlinks(
                 &mut resolver,
                 &[
@@ -1056,7 +1057,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("Checker failed for {}: {:?}", fs_name, e));
             assert_no_errors(&report);
 
-            let mut resolver = ExtResolver::new(&mut io, &meta);
+            let mut resolver = ExtVfs::new(&mut io, meta.clone());
             let dir_entries = resolver
                 .read_dir("/bigdir")
                 .unwrap_or_else(|e| panic!("read_dir failed for {}: {:?}", fs_name, e));
@@ -1111,7 +1112,7 @@ mod tests {
                 }
                 injector.flush().unwrap();
             }
-            let mut resolver = ExtResolver::new(&mut io, &meta);
+            let mut resolver = ExtVfs::new(&mut io, meta.clone());
             assert_eq!(resolver.read_dir("/").unwrap().len(), 801);
             for i in 0..800 {
                 assert_eq!(
@@ -1187,7 +1188,7 @@ mod tests {
                     .has_error()
             );
             assert_eq!(
-                ExtResolver::new(&mut clean_io, &meta)
+                ExtVfs::new(&mut clean_io, meta.clone())
                     .read_file("new-file")
                     .unwrap(),
                 b"new payload"
@@ -1239,7 +1240,7 @@ mod tests {
                 drop(fault);
                 changed += usize::from(disk != baseline);
                 let mut io = MemRimIO::new(&mut disk);
-                let mut resolver = ExtResolver::new(&mut io, &meta);
+                let mut resolver = ExtVfs::new(&mut io, meta.clone());
                 let names = resolver.read_dir("/").unwrap();
                 for i in 0..400 {
                     let name = format!("old-{i:04}");
@@ -1253,7 +1254,6 @@ mod tests {
                         "changed {name} at {index}: {operation:?}"
                     );
                 }
-                drop(resolver);
                 let report = crate::checker::ExtChecker::new(&mut io, &meta)
                     .check_all()
                     .unwrap();

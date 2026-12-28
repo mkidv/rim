@@ -525,7 +525,7 @@ fn check_root_inode<IO: RimRead + ?Sized>(
 
     // Try to read root directory data
     if i_flags & EXT_INODE_FLAG_EXTENTS != 0 {
-        let mut resolver = crate::resolver::ExtResolver::new(io, meta);
+        let mut resolver = crate::vfs::read_ops::ExtResolver::new(io, meta);
         let extents = resolver
             .read_extents(&inode_buf)
             .map_err(|_| FsCheckerError::Invalid("Invalid root extent tree"))?;

@@ -20,7 +20,7 @@ use crate::meta::ZipMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsResolverError, FsResolverResult};
 use rimfs_core::normalize_fs_path;
-use rimfs_core::resolver::{FsTreeResolver, PathIndex, attr::FileAttributes, attr::NodeKind};
+use rimfs_core::resolver::{PathIndex, attr::FileAttributes, attr::NodeKind};
 use rimio::RimRead;
 use rimio::prelude::*;
 
@@ -34,6 +34,7 @@ pub struct ZipResolver<'a, IO: RimRead + ?Sized> {
     _meta: &'a ZipMeta,
     index: PathIndex<ZipEntry>,
     status: FsResolverResult<()>,
+    #[cfg_attr(not(feature = "deflate"), allow(dead_code))]
     payload_budget: usize,
 }
 
@@ -53,11 +54,6 @@ impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
         };
         resolver.status = resolver.load_central_directory();
         resolver
-    }
-
-    /// Maximum decoded payload allocation; compressed input is read in bounded chunks.
-    pub fn payload_budget(&self) -> usize {
-        self.payload_budget
     }
 
     /// Try to construct a new ZipResolver, returning an error if central directory is invalid
@@ -306,15 +302,16 @@ impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
-    fn exists(&mut self, path: &str) -> bool {
+impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
+    #[allow(dead_code)]
+    pub(crate) fn exists(&mut self, path: &str) -> bool {
         if self.status.is_err() {
             return false;
         }
         self.index.contains_path(path)
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         self.status?;
         let clean = normalize_fs_path(path);
         let trimmed = clean.trim_end_matches('/');
@@ -330,7 +327,10 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
             .ok_or(FsResolverError::NotFound)
     }
 
-    fn open_file<'c>(&'c mut self, path: &str) -> FsResolverResult<Box<dyn RimRead + 'c>> {
+    pub(crate) fn open_file<'c>(
+        &'c mut self,
+        path: &str,
+    ) -> FsResolverResult<Box<dyn RimRead + 'c>> {
         self.status?;
         let clean = normalize_fs_path(path);
         let entry = self
@@ -393,7 +393,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
         Err(FsResolverError::Invalid("Unsupported compression method"))
     }
 
-    fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
+    pub(crate) fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
         self.status?;
         let clean = normalize_fs_path(path);
         let entry = self
@@ -417,7 +417,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
             .map_err(|_| FsResolverError::Invalid("Invalid UTF-8 symlink target"))
     }
 
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
+    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
         self.status?;
         let clean = normalize_fs_path(path);
         let trimmed = clean.trim_end_matches('/');

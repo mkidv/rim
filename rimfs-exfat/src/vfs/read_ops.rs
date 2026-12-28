@@ -128,8 +128,8 @@ impl<'a, IO: RimRead + ?Sized> WalkerDataSource for ExFatResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExFatResolver<'a, IO> {
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+impl<'a, IO: RimRead + ?Sized> ExFatResolver<'a, IO> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
         crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
 
@@ -146,122 +146,6 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExFatResolver<'a, IO> {
             .map(|entry| entry.name())
             .collect::<Result<Vec<String>, _>>()?;
         Ok(entries_string)
-    }
-
-    fn open_file<'c>(
-        &'c mut self,
-        path: &str,
-    ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
-        let entry = self.resolve_entry(path)?;
-        crate::ensure!(!entry.is_dir(), FsResolverError::Invalid("Not a file"));
-
-        let size = entry.stream.data_length.get();
-        if entry.stream.valid_data_length.get() > size {
-            return Err(FsResolverError::Invalid("Invalid valid data length"));
-        }
-        if size == 0 {
-            return Ok(alloc::boxed::Box::new(rimio::SliceRimIO::new(&[])));
-        }
-
-        let first_cluster = entry.first_cluster();
-        let is_contiguous = entry.stream.is_contiguous();
-        let total_size = entry.stream.data_length.get();
-        let valid_size = entry.stream.valid_data_length.get();
-        if valid_size > total_size {
-            return Err(FsResolverError::Invalid("Invalid valid data length"));
-        }
-
-        if first_cluster < 2 || first_cluster > self.meta.last_data_unit() {
-            return Err(FsResolverError::Invalid("Invalid first cluster"));
-        }
-        if is_contiguous {
-            let count = total_size.div_ceil(self.meta.unit_size());
-            if first_cluster as u64 + count > self.meta.last_data_unit() as u64 + 1 {
-                return Err(FsResolverError::Invalid("Contiguous file exceeds volume"));
-            }
-            let phys_offset = self.meta.unit_offset(first_cluster);
-            if valid_size == total_size {
-                return Ok(alloc::boxed::Box::new(
-                    rimio::extent::ExtentRimRead::from_contiguous(
-                        &mut *self.io,
-                        phys_offset,
-                        total_size,
-                    ),
-                ));
-            } else {
-                let extents = vec![
-                    rimio::extent::IoExtent {
-                        logical_offset: 0,
-                        source_offset: Some(phys_offset),
-                        len: valid_size,
-                    },
-                    rimio::extent::IoExtent {
-                        logical_offset: valid_size,
-                        source_offset: None,
-                        len: total_size - valid_size,
-                    },
-                ];
-                return Ok(alloc::boxed::Box::new(rimio::extent::ExtentRimRead::new(
-                    &mut *self.io,
-                    extents,
-                    total_size,
-                )));
-            }
-        }
-
-        let cs = self.meta.unit_size();
-        let mut extents = Vec::new();
-        let mut logical_offset = 0u64;
-        let mut cur = ClusterCursor::new_safe(self.meta, first_cluster);
-        cur.for_each_run(self.io, |_io, start, len| {
-            if logical_offset >= total_size {
-                return Ok(());
-            }
-            let phys_offset = self.meta.unit_offset(start);
-            let run_bytes = (len as u64) * cs;
-            let run_len = core::cmp::min(run_bytes, total_size - logical_offset);
-
-            if logical_offset < valid_size {
-                let valid_part = core::cmp::min(run_len, valid_size - logical_offset);
-                extents.push(rimio::extent::IoExtent {
-                    logical_offset,
-                    source_offset: Some(phys_offset),
-                    len: valid_part,
-                });
-                if valid_part < run_len {
-                    extents.push(rimio::extent::IoExtent {
-                        logical_offset: logical_offset + valid_part,
-                        source_offset: None,
-                        len: run_len - valid_part,
-                    });
-                }
-            } else {
-                extents.push(rimio::extent::IoExtent {
-                    logical_offset,
-                    source_offset: None,
-                    len: run_len,
-                });
-            }
-            logical_offset += run_len;
-            Ok(())
-        })?;
-
-        if logical_offset != total_size {
-            return Err(FsResolverError::Invalid("Incomplete file allocation"));
-        }
-
-        Ok(alloc::boxed::Box::new(rimio::extent::ExtentRimRead::new(
-            &mut *self.io,
-            extents,
-            total_size,
-        )))
-    }
-
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
-        match crate::core::resolver::walker::walk_path(self, path)? {
-            Some(entry) => Ok(entry.attr()),
-            None => Ok(FileAttributes::new_dir()),
-        }
     }
 }
 

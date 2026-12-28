@@ -639,14 +639,6 @@ impl ExtDirEntry {
     pub fn is_dir(&self) -> bool {
         self.file_type == EXT_FT_DIR
     }
-
-    pub fn is_file(&self) -> bool {
-        self.file_type == EXT_FT_REG_FILE
-    }
-
-    pub fn is_symlink(&self) -> bool {
-        self.file_type == EXT_FT_SYMLINK
-    }
 }
 
 impl<'a, IO: RimRead + ?Sized> ExtResolver<'a, IO> {
@@ -719,8 +711,8 @@ impl<'a, IO: RimRead + ?Sized> ExtResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExtResolver<'a, IO> {
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+impl<'a, IO: RimRead + ?Sized> ExtResolver<'a, IO> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         let (is_dir, inode, _) = self.resolve_entry_info(path)?;
         crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
 
@@ -728,7 +720,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExtResolver<'a, IO> {
         Ok(entries.into_iter().map(|e| e.name).collect())
     }
 
-    fn open_file<'c>(
+    pub(crate) fn open_file<'c>(
         &'c mut self,
         path: &str,
     ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
@@ -749,7 +741,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExtResolver<'a, IO> {
         )))
     }
 
-    fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
+    pub(crate) fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
         let entry = crate::core::resolver::walker::walk_path(self, path)?
             .ok_or(FsResolverError::NotFound)?;
 
@@ -792,7 +784,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ExtResolver<'a, IO> {
         }
     }
 
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
+    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
         match crate::core::resolver::walker::walk_path(self, path)? {
             Some(entry) => {
                 let inode_buf = self.read_inode(entry.inode)?;

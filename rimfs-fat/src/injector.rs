@@ -324,7 +324,6 @@ mod tests {
     use super::*;
     use crate::core::injector::FsTreeInjector;
     use crate::prelude::*;
-    use crate::resolver::FatResolver;
     use rimfs_core::testing::{assert_structural_tree_eq, nested_files_tree};
     #[cfg(feature = "std")]
     use rimfs_core::vfs::StdVfs;
@@ -342,8 +341,8 @@ mod tests {
         injector.inject_tree(&mut tree).unwrap();
         injector.flush().unwrap();
 
-        let mut parser_back = FatResolver::new(&mut io, &meta);
-        let mut parsed_tree = parser_back.resolve_tree("/*").expect("resolve_tree failed");
+        let mut vfs = FatVfs::new(&mut io, meta.clone());
+        let mut parsed_tree = vfs.resolve_tree("/*").expect("resolve_tree failed");
 
         assert_structural_tree_eq(&mut tree, &mut parsed_tree, name);
     }
@@ -447,12 +446,12 @@ mod tests {
             injector.inject_tree(&mut tree).unwrap();
         }
 
-        // 2. Read with Resolver (Should work)
+        // 2. Read with Vfs (Should work)
         {
-            let mut resolver = FatResolver::new(&mut io, &meta_rim);
-            let attr = resolver.read_attributes("/reli.txt").unwrap();
+            let mut vfs = FatVfs::new(&mut io, meta_rim.clone());
+            let attr = vfs.stat("/reli.txt").unwrap().attr;
             assert!(attr.is_file());
-            let content = resolver.read_file("/reli.txt").unwrap();
+            let content = vfs.read_file("/reli.txt").unwrap();
             assert_eq!(content, b"Reliable content");
         }
 
@@ -469,8 +468,8 @@ mod tests {
 
         // 4. Read again (Should FAIL with CRC mismatch)
         {
-            let mut resolver = FatResolver::new(&mut io, &meta_rim);
-            let res = resolver.read_file("/reli.txt");
+            let mut vfs = FatVfs::new(&mut io, meta_rim.clone());
+            let res = vfs.read_file("/reli.txt");
             assert!(res.is_err(), "Expected CRC error after corruption");
         }
     }
@@ -505,15 +504,9 @@ mod tests {
             assert_eq!(counts.files, 2);
         }
 
-        let mut resolver = FatResolver::new(&mut io, &meta);
-        assert_eq!(
-            resolver.read_file("hello.txt").unwrap(),
-            b"hello from host\n"
-        );
-        assert_eq!(
-            resolver.read_file("nested/unicodé.txt").unwrap(),
-            b"bonjour\n"
-        );
+        let mut vfs = FatVfs::new(&mut io, meta.clone());
+        assert_eq!(vfs.read_file("hello.txt").unwrap(), b"hello from host\n");
+        assert_eq!(vfs.read_file("nested/unicodé.txt").unwrap(), b"bonjour\n");
     }
 
     #[test]
@@ -536,21 +529,21 @@ mod tests {
         injector.inject_tree(&mut tree).unwrap();
         injector.flush().unwrap();
 
-        let mut resolver = FatResolver::new(&mut io, &meta);
+        let mut vfs = FatVfs::new(&mut io, meta.clone());
         assert_eq!(
-            resolver.read_file("long_filename_alpha.txt").unwrap(),
+            vfs.read_file("long_filename_alpha.txt").unwrap(),
             b"alpha content"
         );
         assert_eq!(
-            resolver.read_file("long_filename_beta.txt").unwrap(),
+            vfs.read_file("long_filename_beta.txt").unwrap(),
             b"beta content"
         );
         assert_eq!(
-            resolver.read_file("long_filename_gamma.txt").unwrap(),
+            vfs.read_file("long_filename_gamma.txt").unwrap(),
             b"gamma content"
         );
 
-        let root_dir_entries = resolver.read_dir("/").unwrap();
+        let root_dir_entries = vfs.read_dir("/").unwrap();
         assert!(root_dir_entries.contains(&"long_filename_alpha.txt".to_string()));
         assert!(root_dir_entries.contains(&"long_filename_beta.txt".to_string()));
         assert!(root_dir_entries.contains(&"long_filename_gamma.txt".to_string()));

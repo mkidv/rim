@@ -5,14 +5,11 @@
 use alloc::{boxed::Box, format, string::ToString, vec, vec::Vec};
 use core::cell::Cell;
 
-use rimfs_core::resolver::{FileAttributes, FsNode, FsTreeResolver};
+use rimfs_core::resolver::{FileAttributes, FsNode};
 use rimfs_core::vfs::{FsDriver, FsRegistry, FsVfs, FsVfsError, ProbeMatch};
 use rimio::{BoundedRimIO, MemRimIO, RimIOResult, RimRead, SliceRimIO};
 
-use crate::{
-    FatFormatter, FatFsDriver, FatInjector, FatMeta, FatResolver, FatVfs, FsFormatter,
-    FsTreeInjector,
-};
+use crate::{FatFormatter, FatFsDriver, FatInjector, FatMeta, FatVfs, FsFormatter, FsTreeInjector};
 
 /// Wrapper around any `RimRead` that counts every `read_at` invocation.
 struct CountingRimRead<R> {
@@ -130,21 +127,12 @@ fn fat_vfs_parity_with_resolver_on_readonly_and_borrowed_backends() {
             assert!(!vfs.capabilities().can_write);
             assert!(!vfs.capabilities().case_sensitive);
 
-            // Compare against legacy FatResolver
-            let mut ref_io = SliceRimIO::new(&buf);
-            let mut resolver = FatResolver::new(&mut ref_io, &meta);
-
-            assert_eq!(vfs.read_dir("/").unwrap(), resolver.read_dir("/").unwrap());
-            assert_eq!(
-                vfs.read_dir("/EFI/BOOT").unwrap(),
-                resolver.read_dir("/EFI/BOOT").unwrap()
-            );
+            assert_eq!(vfs.read_dir("/EFI/BOOT").unwrap(), vec!["BOOTX64.EFI"]);
 
             // Stat distinguishes empty file Some(0) from dir None
             let empty = vfs.stat("/EMPTY.TXT").unwrap();
             assert_eq!(empty.size, Some(0));
             assert!(empty.is_file());
-            assert_eq!(empty.attr, resolver.read_attributes("/EMPTY.TXT").unwrap());
 
             let dir = vfs.stat("/EFI").unwrap();
             assert_eq!(dir.size, None);
@@ -157,10 +145,7 @@ fn fat_vfs_parity_with_resolver_on_readonly_and_borrowed_backends() {
                 vfs.read_file(lfn_path).unwrap(),
                 b"Hello from FAT VFS pilot!"
             );
-            assert_eq!(
-                vfs.read_file("/EFI/BOOT/BOOTX64.EFI").unwrap(),
-                resolver.read_file("/EFI/BOOT/BOOTX64.EFI").unwrap()
-            );
+            assert!(!vfs.read_file("/EFI/BOOT/BOOTX64.EFI").unwrap().is_empty());
 
             // Semantic errors
             assert_eq!(vfs.stat("/MISSING"), Err(FsVfsError::NotFound));

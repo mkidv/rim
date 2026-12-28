@@ -14,6 +14,7 @@ use std::{
 };
 
 use super::NtfsVfs;
+use super::read_ops::NtfsResolver;
 use crate::allocator::NtfsAllocator;
 use crate::attr::{NtfsFileAttributes, NtfsFileAttributesExt};
 use crate::constant::{
@@ -31,7 +32,6 @@ use crate::core::vfs::{
 };
 use crate::injector::NtfsInjector;
 use crate::mft::{self, MftAllocator, parse_mft_reference, system_file_mft_reference};
-use crate::resolver::NtfsResolver;
 use crate::types::security::SECURITY_DESCRIPTOR_ROOT;
 use crate::types::{
     DirectoryIndexResult, FileNameAttribute, IndexEntryFlags, IndexEntryHeader, IndexNodeHeader,

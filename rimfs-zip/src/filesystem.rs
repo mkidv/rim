@@ -6,8 +6,8 @@ use crate::checker::ZipChecker;
 use crate::formatter::ZipFormatter;
 use crate::injector::ZipInjector;
 use crate::meta::ZipMeta;
-use crate::resolver::ZipResolver;
 use crate::types::ZipHandle;
+use crate::vfs::ZipVfs;
 use rimfs_core::FsInjectorResult;
 use rimfs_core::filesystem::FsFilesystem;
 use rimio::RimIO;
@@ -22,7 +22,7 @@ impl<'a> FsFilesystem<'a> for Zip {
     type Formatter = ZipFormatter<'a, dyn RimIO + 'a>;
     type Injector = ZipInjector<'a, dyn RimIO + 'a>;
     type Checker = ZipChecker<'a, dyn RimIO + 'a>;
-    type Resolver = ZipResolver<'a, dyn RimIO + 'a>;
+    type Vfs = ZipVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         ZipFormatter::new(io, meta)
@@ -39,8 +39,8 @@ impl<'a> FsFilesystem<'a> for Zip {
         ZipChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        ZipResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        ZipVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

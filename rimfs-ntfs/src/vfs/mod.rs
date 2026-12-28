@@ -3,6 +3,7 @@
 //! NTFS 3.1 Virtual Filesystem (`NtfsVfs<IO>`) and modular registry driver (`NtfsFsDriver`).
 
 mod mut_ops;
+pub(crate) mod read_ops;
 #[cfg(test)]
 mod tests;
 
@@ -17,13 +18,12 @@ use rimio::{RimIO, RimIOError, RimRead};
 use crate::checker::NtfsChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
-use crate::core::resolver::FsTreeResolver;
 use crate::core::vfs::{
     FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::NtfsMeta;
-use crate::resolver::{NtfsResolver, NtfsStreamSpec};
+use read_ops::{NtfsResolver, NtfsStreamSpec};
 
 /// Unified generic NTFS 3.1 VFS structure.
 ///

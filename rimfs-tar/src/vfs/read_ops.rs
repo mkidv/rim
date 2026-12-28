@@ -18,7 +18,7 @@ use crate::meta::TarMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsResolverError, FsResolverResult};
 use rimfs_core::normalize_fs_path;
-use rimfs_core::resolver::{FsTreeResolver, PathIndex, attr::FileAttributes, attr::NodeKind};
+use rimfs_core::resolver::{PathIndex, attr::FileAttributes, attr::NodeKind};
 use rimio::RimRead;
 use rimio::prelude::*;
 
@@ -218,15 +218,16 @@ impl<'a, IO: RimRead + ?Sized> TarResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for TarResolver<'a, IO> {
-    fn exists(&mut self, path: &str) -> bool {
+impl<'a, IO: RimRead + ?Sized> TarResolver<'a, IO> {
+    #[allow(dead_code)]
+    pub(crate) fn exists(&mut self, path: &str) -> bool {
         if self.ensure_index().is_err() {
             return false;
         }
         self.index.as_ref().unwrap().contains_path(path)
     }
 
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
         let norm_path = normalize_fs_path(path);
         let trimmed = norm_path.trim_end_matches('/');
         self.ensure_index()?;
@@ -240,7 +241,10 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for TarResolver<'a, IO> {
         Ok(index.children(trimmed).unwrap_or_default())
     }
 
-    fn open_file<'c>(&'c mut self, path: &str) -> FsResolverResult<Box<dyn RimRead + 'c>> {
+    pub(crate) fn open_file<'c>(
+        &'c mut self,
+        path: &str,
+    ) -> FsResolverResult<Box<dyn RimRead + 'c>> {
         let (entry, _) = self.resolve_entry(path)?;
         crate::ensure!(
             !entry.is_dir(),
@@ -253,7 +257,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for TarResolver<'a, IO> {
         )))
     }
 
-    fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
+    pub(crate) fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
         let (entry, _) = self.resolve_entry(path)?;
         crate::ensure!(
             entry.is_symlink(),
@@ -262,7 +266,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for TarResolver<'a, IO> {
         Ok(entry.link_name)
     }
 
-    fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
+    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
         let norm_path = normalize_fs_path(path);
         let trimmed = norm_path.trim_end_matches('/');
         if trimmed.is_empty() {

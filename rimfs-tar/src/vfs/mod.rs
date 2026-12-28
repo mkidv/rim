@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! ISO 9660 Virtual Filesystem (`IsoVfs<IO>`) and strict registry driver (`IsoFsDriver`).
+//! POSIX USTAR TAR Virtual Filesystem (`TarVfs<IO>`) and strict registry driver (`TarFsDriver`).
+
+pub(crate) mod read_ops;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -8,36 +10,35 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 #[cfg(feature = "std")]
 use std::{boxed::Box, string::String, vec::Vec};
 
-use rimio::{RimIO, RimIOError, RimRead};
+use rimio::{RimIO, RimIOError, RimRead, RimReadStructExt};
 
-use crate::checker::IsoChecker;
+use crate::checker::TarChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::injector::FsTreeInjector;
-use crate::core::resolver::FsTreeResolver;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
     VfsCapabilities, VfsMutationGuard, VfsStat,
 };
-use crate::injector::IsoInjector;
-use crate::meta::IsoMeta;
-use crate::resolver::IsoResolver;
-use crate::types::{ISO_SECTOR_SIZE, ISO_STANDARD_ID, VD_PRIMARY};
+use crate::injector::TarInjector;
+use crate::meta::TarMeta;
+use crate::types::{TAR_BLOCK_SIZE, USTAR_MAGIC, UstarHeader, parse_octal};
+use read_ops::TarResolver;
 
-/// Unified generic ISO 9660 / Joliet / Rock Ridge VFS structure.
+/// Unified generic TAR archive VFS structure.
 ///
-/// - `IsoVfs::open(io)` / `IsoVfs::new(io, meta)`: read-only image navigation (`can_read = true`).
-/// - `IsoVfs::new_mut(io, meta)`: global-layout batch mastering (`can_write = true, can_batch = true`).
-pub struct IsoVfs<IO> {
+/// - `TarVfs::open(io)` / `TarVfs::new(io, meta)`: read-only archive navigation (`can_read = true`).
+/// - `TarVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
+pub struct TarVfs<IO> {
     io: IO,
-    meta: IsoMeta,
+    meta: TarMeta,
     create_mode: bool,
     guard: VfsMutationGuard,
 }
 
-impl<IO> IsoVfs<IO> {
-    pub fn new(io: IO, meta: IsoMeta) -> Self {
+impl<IO> TarVfs<IO> {
+    pub fn new(io: IO, meta: TarMeta) -> Self {
         Self {
             io,
             meta,
@@ -46,7 +47,7 @@ impl<IO> IsoVfs<IO> {
         }
     }
 
-    pub fn new_mut(io: IO, meta: IsoMeta) -> Self {
+    pub fn new_mut(io: IO, meta: TarMeta) -> Self {
         Self {
             io,
             meta,
@@ -56,7 +57,7 @@ impl<IO> IsoVfs<IO> {
     }
 
     #[inline]
-    pub fn meta(&self) -> &IsoMeta {
+    pub fn meta(&self) -> &TarMeta {
         &self.meta
     }
 
@@ -66,18 +67,17 @@ impl<IO> IsoVfs<IO> {
     }
 }
 
-impl<IO: RimRead> IsoVfs<IO> {
+impl<IO: RimRead> TarVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
         let len = io.total_size().unwrap_or(0);
-        let meta = IsoMeta::new(len, None)?;
-        let _ = IsoResolver::try_new(&mut io, &meta)?;
+        let meta = TarMeta::new(len, None)?;
         Ok(Self::new(io, meta))
     }
 }
 
-impl<IO: RimRead> FsVfs for IsoVfs<IO> {
+impl<IO: RimRead> FsVfs for TarVfs<IO> {
     fn identifier(&self) -> &'static str {
-        "ISO9660"
+        "TAR"
     }
 
     fn capabilities(&self) -> VfsCapabilities {
@@ -89,19 +89,19 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
                 can_rename: false,
                 can_replace: false,
                 can_batch: true,
-                case_sensitive: false,
+                case_sensitive: true,
                 supports_symlinks: true,
             }
         } else {
-            VfsCapabilities::read_only(false, true)
+            VfsCapabilities::read_only(true, true)
         }
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
+        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
         let attr = resolver.read_attributes(path)?;
         if attr.is_dir() {
             Ok(VfsStat::new_dir(attr))
@@ -117,44 +117,48 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
+        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
         Ok(resolver.read_dir(path)?)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let (phys_offset, size) = {
-            let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
-            resolver.file_extent(path)?
+        let (data_offset, size) = {
+            let mut resolver = TarResolver::new(&mut self.io, &self.meta);
+            let (entry, _) = resolver.resolve_entry(path)?;
+            if entry.is_dir() {
+                return Err(FsVfsError::IsADirectory);
+            }
+            (entry.data_offset, entry.size)
         };
         Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
             &mut self.io,
-            phys_offset,
+            data_offset,
             size,
         )))
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
         if self.create_mode {
-            return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
+            return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
+        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
         Ok(resolver.read_link(path)?)
     }
 }
 
-impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
+impl<IO: RimIO> FsVfsMut for TarVfs<IO> {
     fn mutation_state(&self) -> MutationState {
         self.guard.state()
     }
 
     fn create_dir(&mut self, _path: &str, _attr: &FileAttributes) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 mastering requires global layout; use import_tree/import_node",
+            "TAR archives are sequential write-once; use import_tree/import_node",
         ))
     }
 
@@ -167,19 +171,19 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
         _overwrite: bool,
     ) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 mastering requires global layout; use import_tree/import_node",
+            "TAR archives are sequential write-once; use import_tree/import_node",
         ))
     }
 
     fn remove(&mut self, _path: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 does not support in-place removal",
+            "TAR archives do not support in-place removal",
         ))
     }
 
     fn rename(&mut self, _from: &str, _to: &str) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 does not support in-place rename",
+            "TAR archives do not support in-place rename",
         ))
     }
 
@@ -193,7 +197,7 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
 
     fn begin_batch(&mut self) -> FsVfsResult<()> {
         Err(FsVfsError::Unsupported(
-            "Use import_tree/import_node for ISO 9660 mastering",
+            "Use import_tree/import_node for sequential TAR creation",
         ))
     }
 
@@ -215,7 +219,7 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = TarInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
@@ -230,7 +234,7 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
+        let mut injector = TarInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree(node) {
             Ok(()) => Ok(FsNodeCounts::default()),
             Err(e) => {
@@ -241,38 +245,58 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
     }
 }
 
-/// Modular [`FsDriver`] implementation for ISO 9660 images.
+/// Modular [`FsDriver`] implementation for POSIX USTAR / GNU TAR archives.
+///
+/// Strictly validates USTAR magic and header checksum so unknown, zeroed, or
+/// unrelated volumes are never falsely identified as TAR.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct IsoFsDriver;
+pub struct TarFsDriver;
 
-impl IsoFsDriver {
+impl TarFsDriver {
     pub const fn new() -> Self {
         Self
     }
 }
 
-impl FsDriver for IsoFsDriver {
+impl FsDriver for TarFsDriver {
     fn identifier(&self) -> &'static str {
-        "ISO9660"
+        "TAR"
     }
 
-    fn probe(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
-        let pvd_offset = 16u64 * ISO_SECTOR_SIZE as u64;
-        let mut header = [0u8; 7];
-        match io.read_at(pvd_offset, &mut header) {
-            Ok(()) => {}
+    fn probe(&self, io: &mut dyn RimRead, hint: Option<&str>) -> FsVfsResult<ProbeMatch> {
+        let header: UstarHeader = match io.read_struct(0) {
+            Ok(h) => h,
             Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
             Err(e) => return Err(FsVfsError::IO(e)),
-        }
-        if &header[1..6] != ISO_STANDARD_ID {
+        };
+
+        if header.is_zero() {
+            if hint.is_some_and(|h| h.eq_ignore_ascii_case("tar")) {
+                let mut trailer = [0u8; TAR_BLOCK_SIZE];
+                match io.read_at(TAR_BLOCK_SIZE as u64, &mut trailer) {
+                    Ok(()) if trailer.iter().all(|&b| b == 0) => return Ok(ProbeMatch::Matched),
+                    Ok(()) => return Ok(ProbeMatch::Corrupted("Invalid empty TAR trailer")),
+                    Err(RimIOError::OutOfBounds) => return Ok(ProbeMatch::NoMatch),
+                    Err(e) => return Err(FsVfsError::IO(e)),
+                }
+            }
             return Ok(ProbeMatch::NoMatch);
         }
-        if header[0] != VD_PRIMARY || header[6] != 1 {
-            return Ok(ProbeMatch::Corrupted(
-                "Invalid ISO 9660 Primary Volume Descriptor",
-            ));
+
+        let is_ustar_magic = &header.magic == USTAR_MAGIC || &header.magic == b"ustar ";
+        let checksum_ok = header.calculate_checksum() as u64 == parse_octal(&header.checksum);
+
+        if is_ustar_magic {
+            if checksum_ok {
+                Ok(ProbeMatch::Matched)
+            } else {
+                Ok(ProbeMatch::Corrupted("TAR header checksum mismatch"))
+            }
+        } else if hint.is_some_and(|h| h.eq_ignore_ascii_case("tar")) && checksum_ok {
+            Ok(ProbeMatch::Matched)
+        } else {
+            Ok(ProbeMatch::NoMatch)
         }
-        Ok(ProbeMatch::Matched)
     }
 
     fn open_read<'a>(
@@ -280,7 +304,7 @@ impl FsDriver for IsoFsDriver {
         io: Box<dyn RimRead + 'a>,
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfs + 'a>> {
-        Ok(Box::new(IsoVfs::open(io)?))
+        Ok(Box::new(TarVfs::open(io)?))
     }
 
     fn open_mut<'a>(
@@ -289,15 +313,15 @@ impl FsDriver for IsoFsDriver {
         _hint: Option<&str>,
     ) -> FsVfsResult<Box<dyn FsVfsMut + 'a>> {
         Err(FsVfsError::Unsupported(
-            "ISO 9660 is a read-only mastering format; use IsoVfs::new_mut for creation",
+            "TAR archives are sequential write-once; use TarVfs::new_mut for creation",
         ))
     }
 
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
         let len = io.total_size().unwrap_or(0);
-        let meta = IsoMeta::new(len, None)?;
-        let mut checker = IsoChecker::new(io, &meta);
+        let meta = TarMeta::new(len, None)?;
+        let mut checker = TarChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

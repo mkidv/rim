@@ -18,7 +18,7 @@ use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsInjectorError, FsInjectorResult};
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::{FsNodeCounts, FsTreeResolver, attr::FileAttributes, node::FsNode};
+use rimfs_core::resolver::{FsNodeCounts, attr::FileAttributes, node::FsNode};
 use rimfs_core::vfs::FsVfs;
 use rimio::{RimIO, RimRead};
 
@@ -722,50 +722,6 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
         Ok(())
     }
 
-    fn stream_resolver_file_payloads(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        plan: &IsoLayoutPlan,
-    ) -> FsInjectorResult<()> {
-        let max_size = plan
-            .files
-            .iter()
-            .filter(|f| !f.is_symlink)
-            .map(|f| f.size)
-            .max()
-            .unwrap_or(0);
-        if max_size == 0 {
-            return Ok(());
-        }
-        let mut buf = vec![0u8; max_size.min(64 * 1024) as usize];
-        for planned_file in plan.files.iter().filter(|file| !file.is_symlink) {
-            if planned_file.size == 0 {
-                continue;
-            }
-            let source_path =
-                planned_file
-                    .source_path
-                    .as_deref()
-                    .ok_or(FsInjectorError::Invalid(
-                        "Missing resolver source path for planned ISO file",
-                    ))?;
-            let mut source = resolver.open_file(source_path)?;
-            let mut remaining = planned_file.size;
-            let mut src_off = 0;
-            let mut dst_off = planned_file.lba as u64 * ISO_SECTOR_SIZE as u64;
-
-            while remaining > 0 {
-                let to_read = remaining.min(buf.len() as u64) as usize;
-                source.read_at(src_off, &mut buf[..to_read])?;
-                self.io.write_at(dst_off, &buf[..to_read])?;
-                dst_off += to_read as u64;
-                src_off += to_read as u64;
-                remaining -= to_read as u64;
-            }
-        }
-        Ok(())
-    }
-
     fn stream_vfs_file_payloads(
         &mut self,
         src: &mut dyn FsVfs,
@@ -814,7 +770,7 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
 impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
     fn write_dir(&mut self, _name: &str, _attr: &FileAttributes) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental directory mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental directory mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
@@ -826,13 +782,13 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         _attr: &FileAttributes,
     ) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental file mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental file mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
     fn set_root_context(&mut self, _attr: &FileAttributes) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental root mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental root mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
@@ -854,26 +810,6 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         self.stream_vfs_file_payloads(src, &plan)?;
         self.io.flush()?;
         Ok(counts)
-    }
-
-    fn inject_tree_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        let (plan, counts) = IsoLayoutPlan::build_from_resolver(resolver, path, self.meta)?;
-        self.write_plan(&plan)?;
-        self.stream_resolver_file_payloads(resolver, &plan)?;
-        self.io.flush()?;
-        Ok(counts)
-    }
-
-    fn inject_entry_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.inject_tree_from_resolver(resolver, path)
     }
 
     fn flush(&mut self) -> FsInjectorResult {

@@ -15,6 +15,7 @@ use std::{
     vec::Vec,
 };
 
+use super::read_ops::read_dir_entries as raw_read_dir_entries;
 use super::{BatchDirContext, FatVfs};
 use crate::allocator::{FatAllocator, FatHandle};
 use crate::attr::FatFileAttributes;
@@ -32,7 +33,6 @@ use crate::core::vfs::{
     normalize_vfs_path, split_parent_and_name,
 };
 use crate::meta::FatMeta;
-use crate::resolver::read_dir_entries as raw_read_dir_entries;
 use crate::types::{FatEntries, FatEodEntry, FatFsInfo};
 use rimio::{RimIO, RimRead, RimReadStructExt, RimWriteStructExt, run::RunList};
 

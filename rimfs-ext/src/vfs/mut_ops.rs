@@ -6,6 +6,7 @@ use alloc::{string::String, vec, vec::Vec};
 use std::{string::String, vec, vec::Vec};
 
 use super::ExtVfs;
+use super::read_ops::ExtResolver;
 use crate::allocator::ExtAllocator;
 use crate::constant::*;
 use crate::core::allocator::FsAllocator;
@@ -19,7 +20,6 @@ use crate::core::vfs::{
     normalize_vfs_path, split_parent_and_name,
 };
 use crate::injector::ExtInjector;
-use crate::resolver::ExtResolver;
 use crate::types::{
     ExtDirEntry, ExtDirEntryHeader, ExtExtent, ExtExtentHeader, ExtExtentIndex, ExtInode,
     ExtInodeHeader, build_block_map,

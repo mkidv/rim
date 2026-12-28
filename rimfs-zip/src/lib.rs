@@ -15,7 +15,6 @@ mod filesystem;
 mod formatter;
 mod injector;
 mod meta;
-mod resolver;
 pub mod types;
 pub mod vfs;
 
@@ -25,7 +24,6 @@ pub use filesystem::Zip;
 pub use formatter::ZipFormatter;
 pub use injector::ZipInjector;
 pub use meta::ZipMeta;
-pub use resolver::ZipResolver;
 pub use types::{ZipEntry, ZipHandle};
 pub use vfs::{ZipFsDriver, ZipVfs};
 
@@ -35,8 +33,8 @@ pub mod traits {
     pub use super::formatter::ZipFormatter;
     pub use super::injector::ZipInjector;
     pub use super::meta::ZipMeta;
-    pub use super::resolver::ZipResolver;
     pub use super::types::ZipHandle;
+    pub use super::vfs::{ZipFsDriver, ZipVfs};
 }
 
 pub mod prelude {

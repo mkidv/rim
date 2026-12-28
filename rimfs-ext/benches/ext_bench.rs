@@ -184,9 +184,8 @@ fn bench_ext4_large_read(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(WRITE_SIZE as u64));
     group.bench_function("read_10mb_contiguous_mem", |b| {
         b.iter(|| {
-            let mut io = MemRimIO::new(&mut disk_buf);
-            let mut resolver = ExtResolver::new(&mut io, &meta);
-            let data = resolver.read_file("bigfile.bin").unwrap();
+            let mut vfs = ExtVfs::new(MemRimIO::new(&mut disk_buf), meta.clone());
+            let data = vfs.read_file("bigfile.bin").unwrap();
             assert_eq!(data.len(), WRITE_SIZE);
         });
     });
@@ -216,9 +215,8 @@ fn bench_ext4_large_read(c: &mut Criterion) {
 
     group.bench_function("read_10mb_contiguous_disk", |b| {
         b.iter(|| {
-            let mut io = StdRimIO::new(&mut file);
-            let mut resolver = ExtResolver::new(&mut io, &meta);
-            let data = resolver.read_file("bigfile.bin").unwrap();
+            let mut vfs = ExtVfs::new(StdRimIO::new(&mut file), meta.clone());
+            let data = vfs.read_file("bigfile.bin").unwrap();
             assert_eq!(data.len(), WRITE_SIZE);
         });
     });
@@ -249,9 +247,9 @@ fn bench_ext4_large_read(c: &mut Criterion) {
     group.bench_function("read_10mb_contiguous_mmap", |b| {
         b.iter_with_setup(
             || unsafe { MmapRimIO::new(file_mmap.try_clone().unwrap()) }.unwrap(),
-            |mut io| {
-                let mut resolver = ExtResolver::new(&mut io, &meta);
-                let data = resolver.read_file("bigfile.bin").unwrap();
+            |io| {
+                let mut vfs = ExtVfs::new(io, meta.clone());
+                let data = vfs.read_file("bigfile.bin").unwrap();
                 assert_eq!(data.len(), WRITE_SIZE);
             },
         );

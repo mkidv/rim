@@ -192,7 +192,7 @@ impl<'a, IO: RimRead + ?Sized> ExtWalker<'a, IO> {
             }
 
             // Use resolver to read entries
-            let mut resolver = crate::resolver::ExtResolver::new(self.io, self.meta);
+            let mut resolver = crate::vfs::read_ops::ExtResolver::new(self.io, self.meta);
             let entries = match resolver.read_dir_entries(dir_inode) {
                 Ok(e) => e,
                 Err(e) => {

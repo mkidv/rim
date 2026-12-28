@@ -3,6 +3,7 @@
 //! ext2/3/4 Virtual Filesystem (`ExtVfs<IO>`) and modular registry driver (`ExtFsDriver`).
 
 mod mut_ops;
+pub(crate) mod read_ops;
 #[cfg(test)]
 mod tests;
 
@@ -17,13 +18,12 @@ use rimio::{RimIO, RimIOError, RimRead};
 use crate::checker::ExtChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
-use crate::core::resolver::FsTreeResolver;
 use crate::core::vfs::{
     FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExtMeta;
-use crate::resolver::ExtResolver;
+use read_ops::ExtResolver;
 
 /// Unified generic ext2/3/4 VFS structure.
 ///

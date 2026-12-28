@@ -2,12 +2,13 @@ pub mod conformance;
 pub mod spec_compliance;
 
 use super::*;
+use crate::vfs::read_ops::TarResolver;
 #[cfg(not(feature = "std"))]
 use alloc::format;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::FsTreeResolver;
 use rimfs_core::testing::{assert_has_error, assert_no_findings, basic_tree};
+use rimfs_core::vfs::FsVfs;
 use rimio::SliceRimIO;
 use rimio::{MemRimIO, RimRead, RimWrite};
 
@@ -84,10 +85,10 @@ fn test_tar_create_without_formatter_and_read_only_resolver() {
         .unwrap()
         .inject_tree(&mut basic_tree())
         .unwrap();
-    let mut slice_io = SliceRimIO::new(&disk_buf);
-    let mut resolver = TarResolver::new(&mut slice_io, &meta);
+    let slice_io = SliceRimIO::new(&disk_buf);
+    let mut vfs = TarVfs::new(slice_io, meta);
     assert_eq!(
-        resolver.read_file("subdir/nested.txt").unwrap(),
+        vfs.read_file("subdir/nested.txt").unwrap(),
         b"Nested file content"
     );
 }
