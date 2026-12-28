@@ -13,6 +13,7 @@ use crate::{
     resolver::attr::{FileAttributes, NodeKind},
     resolver::node::FsNodeCounts,
     utils::path_utils::{extract_name_from_path, is_wildcard, join_paths, strip_wildcard},
+    vfs::{FsVfs, VfsStat},
 };
 
 pub struct FsContext<Handle: FsHandle, B = Vec<u8>> {
@@ -257,6 +258,132 @@ pub trait FsTreeInjector<Handle: FsHandle> {
             self.inject_node(node, false)?;
             self.flush()?;
             Ok(())
+        })();
+        if result.is_err() {
+            self.operation_failed();
+        }
+        result
+    }
+
+    /// Injects a [`FsVfs`] tree directly without any resolver wrapper.
+    ///
+    /// Uses single-pass `read_dir_entries` and keeps at most one source file stream alive at a time.
+    #[must_use = "injection result must be checked for errors"]
+    fn inject_tree_from_vfs(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        self.check_active()?;
+        let result = (|| {
+            let root_attr = if is_wildcard(path) {
+                FileAttributes::new_dir()
+            } else {
+                src.stat(path)?.attr
+            };
+            self.set_root_context(&root_attr)?;
+            let counts = self.inject_from_vfs(src, path, true)?;
+            self.flush()?;
+            Ok(counts)
+        })();
+        if result.is_err() {
+            self.operation_failed();
+        }
+        result
+    }
+
+    /// Recursive VFS injection helper.
+    ///
+    /// At most one source file stream is alive at a time.
+    fn inject_from_vfs(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+        recurse: bool,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        self.inject_from_vfs_with_stat(src, path, None, recurse)
+    }
+
+    fn inject_from_vfs_with_stat(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+        known_stat: Option<VfsStat>,
+        recurse: bool,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        self.check_active()?;
+        let result = (|| {
+            if is_wildcard(path) {
+                let base_path = strip_wildcard(path);
+                let mut counts = FsNodeCounts::default();
+                for entry in src.read_dir_entries(base_path)? {
+                    let entry_path = join_paths(base_path, &entry.name);
+                    let child_counts = self.inject_from_vfs_with_stat(
+                        src,
+                        &entry_path,
+                        Some(entry.stat),
+                        recurse,
+                    )?;
+                    counts.dirs += child_counts.dirs;
+                    counts.files += child_counts.files;
+                    counts.symlinks += child_counts.symlinks;
+                    counts.bytes += child_counts.bytes;
+                }
+                self.flush_current()?;
+                return Ok(counts);
+            }
+
+            let stat = match known_stat {
+                Some(s) => s,
+                None => src.stat(path)?,
+            };
+            let name = extract_name_from_path(path);
+            let mut counts = FsNodeCounts::default();
+
+            match stat.attr.kind {
+                NodeKind::Directory => {
+                    counts.dirs += 1;
+                    if !name.is_empty() {
+                        self.write_dir(name, &stat.attr)?;
+                    }
+                    if recurse {
+                        for entry in src.read_dir_entries(path)? {
+                            let entry_path = join_paths(path, &entry.name);
+                            let child_counts = self.inject_from_vfs_with_stat(
+                                src,
+                                &entry_path,
+                                Some(entry.stat),
+                                recurse,
+                            )?;
+                            counts.dirs += child_counts.dirs;
+                            counts.files += child_counts.files;
+                            counts.symlinks += child_counts.symlinks;
+                            counts.bytes += child_counts.bytes;
+                        }
+                    }
+                    self.flush_current()?;
+                }
+                NodeKind::Regular => {
+                    let mut source = src.open_file(path)?;
+                    let size = match stat.size {
+                        Some(s) => s,
+                        None => source.total_size().map_err(FsInjectorError::IO)?,
+                    };
+                    self.write_file(name, source.as_mut(), size, &stat.attr)?;
+                    counts.files += 1;
+                    counts.bytes += size;
+                }
+                NodeKind::Symlink => {
+                    let target = src.read_link(path)?;
+                    self.write_symlink(name, &target, &stat.attr)?;
+                    counts.symlinks += 1;
+                }
+                _ => {
+                    return Err(FsInjectorError::Unsupported("Unsupported VFS entry kind"));
+                }
+            }
+
+            Ok(counts)
         })();
         if result.is_err() {
             self.operation_failed();

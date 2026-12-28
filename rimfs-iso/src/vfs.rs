@@ -10,6 +10,7 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 use rimio::{RimIO, RimIOError, RimRead};
 
+use crate::checker::IsoChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::FsTreeResolver;
@@ -17,7 +18,7 @@ use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
-    VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
+    VfsCapabilities, VfsMutationGuard, VfsStat,
 };
 use crate::injector::IsoInjector;
 use crate::meta::IsoMeta;
@@ -214,9 +215,8 @@ impl<IO: RimIO> FsVfsMut for IsoVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut bridge = VfsAsResolver(src);
         let mut injector = IsoInjector::new(&mut self.io, &self.meta)?;
-        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+        match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
                 self.guard.poison();
@@ -297,7 +297,7 @@ impl FsDriver for IsoFsDriver {
         use crate::core::checker::FsChecker;
         let len = io.total_size().unwrap_or(0);
         let meta = IsoMeta::new(len, None)?;
-        let mut checker = crate::checker::IsoChecker::new(io, &meta);
+        let mut checker = IsoChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

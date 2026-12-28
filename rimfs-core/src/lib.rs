@@ -50,8 +50,8 @@ pub mod traits {
     pub use super::validate::Validate;
     #[cfg(feature = "alloc")]
     pub use super::vfs::{
-        AbortOutcome, DirEntry, FsDriver, FsRegistry, FsVfs, FsVfsError, FsVfsMut, FsVfsResult,
-        MutationState, ProbeMatch, VfsCapabilities, VfsMutationGuard, VfsStat,
+        AbortOutcome, FsDriver, FsRegistry, FsVfs, FsVfsError, FsVfsMut, FsVfsResult,
+        MutationState, ProbeMatch, VfsCapabilities, VfsDirEntry, VfsMutationGuard, VfsStat,
     };
 }
 

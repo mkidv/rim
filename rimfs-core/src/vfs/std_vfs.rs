@@ -15,7 +15,7 @@ use crate::utils::path_utils::clean_and_normalize_path;
 use crate::utils::time_utils::systemtime_to_offsetdatetime;
 use crate::vfs::errors::{FsVfsError, FsVfsResult};
 use crate::vfs::types::{
-    AbortOutcome, DirEntry, MutationState, VfsCapabilities, VfsMutationGuard, VfsStat,
+    AbortOutcome, MutationState, VfsCapabilities, VfsDirEntry, VfsMutationGuard, VfsStat,
 };
 use crate::vfs::{FsVfs, FsVfsMut};
 
@@ -338,7 +338,7 @@ impl FsVfs for StdVfs {
         Ok(names)
     }
 
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
+    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         let host_path = self.resolve_host_path(path, false)?;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&host_path)? {
@@ -350,7 +350,7 @@ impl FsVfs for StdVfs {
             let entry_path = entry.path();
             let meta = fs::symlink_metadata(&entry_path)?;
             let stat = Self::metadata_to_stat(&entry_path, &meta);
-            entries.push(DirEntry { name, stat });
+            entries.push(VfsDirEntry { name, stat });
         }
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)

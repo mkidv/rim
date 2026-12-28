@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 
 use rimfs::core::resolver::attr::{FileAttributes, NodeKind};
-use rimfs::core::vfs::{DirEntry, VfsCapabilities, VfsStat};
+use rimfs::core::vfs::{VfsCapabilities, VfsDirEntry, VfsStat};
 use rimio::prelude::ReadOnlyFileRimIO;
 
 use crate::commands::shell::{format_hexdump, resolve_shell_path};
@@ -52,7 +52,7 @@ struct ExplorerApp {
     active_fs: String,
     active_caps: VfsCapabilities,
     cwd: String,
-    all_entries: Vec<DirEntry>,
+    all_entries: Vec<VfsDirEntry>,
     entry_state: ListState,
     focus: FocusPane,
     filter: String,
@@ -103,10 +103,10 @@ impl ExplorerApp {
         Ok(app)
     }
 
-    fn visible_entries(&self) -> Vec<DirEntry> {
+    fn visible_entries(&self) -> Vec<VfsDirEntry> {
         let mut out = Vec::new();
         if self.cwd != "/" && self.filter.is_empty() {
-            out.push(DirEntry {
+            out.push(VfsDirEntry {
                 name: "..".to_string(),
                 stat: VfsStat::new_dir(FileAttributes::new_dir()),
             });
@@ -159,7 +159,7 @@ impl ExplorerApp {
         }
     }
 
-    fn selected_entry(&self) -> Option<DirEntry> {
+    fn selected_entry(&self) -> Option<VfsDirEntry> {
         let idx = self.entry_state.selected()?;
         self.visible_entries().get(idx).cloned()
     }

@@ -8,7 +8,7 @@ use colored::Colorize;
 use rimfs::StdVfs;
 use rimfs::core::resolver::attr::NodeKind;
 use rimfs::core::utils::path_utils::join_paths;
-use rimfs::core::vfs::{DirEntry, FsVfs};
+use rimfs::core::vfs::{FsVfs, VfsDirEntry};
 
 use crate::copy::endpoint::CopyEndpoint;
 use crate::session::{DiskSession, SessionMode};
@@ -41,7 +41,7 @@ where
     session.with_vfs_read(ep.partition, |vfs| f(vfs, &ep.internal_path))
 }
 
-fn format_entry_name(entry: &DirEntry) -> String {
+fn format_entry_name(entry: &VfsDirEntry) -> String {
     match entry.stat.kind() {
         NodeKind::Directory => format!("{}/", entry.name.blue().bold()),
         NodeKind::Symlink => entry.name.cyan().to_string(),
@@ -49,7 +49,7 @@ fn format_entry_name(entry: &DirEntry) -> String {
     }
 }
 
-fn format_long_line(entry: &DirEntry) -> String {
+fn format_long_line(entry: &VfsDirEntry) -> String {
     let kind_ch = match entry.stat.kind() {
         NodeKind::Directory => 'd',
         NodeKind::Symlink => 'l',
@@ -95,7 +95,7 @@ pub fn run_ls(target: &str, long: bool) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("Cannot stat '{path}': {e}"))?;
         if !stat.is_dir() {
             let name = path.rsplit('/').next().unwrap_or(path).to_string();
-            let entry = DirEntry { name, stat };
+            let entry = VfsDirEntry { name, stat };
             if long {
                 println!("{}", format_long_line(&entry));
             } else {

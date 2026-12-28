@@ -327,7 +327,7 @@ mod tests {
     use crate::resolver::FatResolver;
     use rimfs_core::testing::{assert_structural_tree_eq, nested_files_tree};
     #[cfg(feature = "std")]
-    use rimfs_core::vfs::{StdVfs, VfsAsResolver};
+    use rimfs_core::vfs::StdVfs;
     #[cfg(feature = "std")]
     use std::io::Write;
 
@@ -495,11 +495,10 @@ mod tests {
 
         {
             let mut std_vfs = StdVfs::new();
-            let mut resolver = VfsAsResolver(&mut std_vfs);
             let mut injector = FatInjector::new(&mut io, &meta).unwrap();
             let path = source_dir.path().join("*");
             let counts = injector
-                .inject_tree_from_resolver(&mut resolver, path.to_str().unwrap())
+                .inject_tree_from_vfs(&mut std_vfs, path.to_str().unwrap())
                 .unwrap();
 
             assert_eq!(counts.dirs, 1);

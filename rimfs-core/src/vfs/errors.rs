@@ -6,7 +6,10 @@ use core::fmt;
 
 use rimio::errors::RimIOError;
 
-use crate::errors::{FsCheckerError, FsCursorError, FsError, FsParsingError, FsResolverError};
+use crate::errors::{
+    FsAllocatorError, FsCheckerError, FsCursorError, FsError, FsInjectorError, FsParsingError,
+    FsResolverError,
+};
 
 /// Result alias for VFS operations.
 pub type FsVfsResult<T = ()> = Result<T, FsVfsError>;
@@ -166,9 +169,8 @@ impl From<FsCheckerError> for FsVfsError {
     }
 }
 
-impl From<crate::errors::FsAllocatorError> for FsVfsError {
-    fn from(e: crate::errors::FsAllocatorError) -> Self {
-        use crate::errors::FsAllocatorError;
+impl From<FsAllocatorError> for FsVfsError {
+    fn from(e: FsAllocatorError) -> Self {
         match e {
             FsAllocatorError::IO(io) => FsVfsError::IO(io),
             FsAllocatorError::OutOfBlocks => FsVfsError::OutOfSpace,
@@ -178,9 +180,8 @@ impl From<crate::errors::FsAllocatorError> for FsVfsError {
     }
 }
 
-impl From<crate::errors::FsInjectorError> for FsVfsError {
-    fn from(e: crate::errors::FsInjectorError) -> Self {
-        use crate::errors::{FsAllocatorError, FsInjectorError};
+impl From<FsInjectorError> for FsVfsError {
+    fn from(e: FsInjectorError) -> Self {
         match e {
             FsInjectorError::IO(io) => FsVfsError::IO(io),
             FsInjectorError::Allocator(FsAllocatorError::OutOfBlocks) => FsVfsError::OutOfSpace,
@@ -191,6 +192,17 @@ impl From<crate::errors::FsInjectorError> for FsVfsError {
             FsInjectorError::Invalid(msg) => FsVfsError::InvalidPath(msg),
             FsInjectorError::Other(msg) => FsVfsError::Corrupted(msg),
             _ => FsVfsError::Corrupted(e.msg()),
+        }
+    }
+}
+
+impl From<FsVfsError> for FsInjectorError {
+    fn from(e: FsVfsError) -> Self {
+        match e {
+            FsVfsError::IO(io) => FsInjectorError::IO(io),
+            FsVfsError::Unsupported(msg) => FsInjectorError::Unsupported(msg),
+            FsVfsError::NotFound => FsInjectorError::Resolver(FsResolverError::NotFound),
+            other => FsInjectorError::Invalid(other.msg()),
         }
     }
 }

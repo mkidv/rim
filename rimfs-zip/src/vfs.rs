@@ -10,6 +10,7 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 use rimio::{RimIO, RimIOError, RimRead};
 
+use crate::checker::ZipChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
 use crate::core::injector::FsTreeInjector;
@@ -18,11 +19,11 @@ use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
-    VfsAsResolver, VfsCapabilities, VfsMutationGuard, VfsStat,
+    VfsCapabilities, VfsMutationGuard, VfsStat,
 };
 use crate::injector::ZipInjector;
 use crate::meta::ZipMeta;
-use crate::resolver::ZipResolver;
+use crate::resolver::{Crc32StoredReader, ZipResolver, ZipStreamSpec};
 
 /// Unified generic ZIP archive VFS structure.
 ///
@@ -129,21 +130,19 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
             resolver.file_stream_spec(path)?
         };
         match spec {
-            crate::resolver::ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
-            crate::resolver::ZipStreamSpec::Stored {
+            ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
+            ZipStreamSpec::Stored {
                 data_offset,
                 size,
                 crc32,
-            } => Ok(Box::new(crate::resolver::Crc32StoredReader::new(
+            } => Ok(Box::new(Crc32StoredReader::new(
                 &mut self.io,
                 data_offset,
                 size,
                 crc32,
             ))),
             #[cfg(feature = "deflate")]
-            crate::resolver::ZipStreamSpec::Buffered(bytes) => {
-                Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
-            }
+            ZipStreamSpec::Buffered(bytes) => Ok(Box::new(rimio::prelude::VecRimIO::new(bytes))),
         }
     }
 
@@ -224,9 +223,8 @@ impl<IO: RimIO> FsVfsMut for ZipVfs<IO> {
             return Err(FsVfsError::ReadOnly);
         }
         self.guard.ensure_not_poisoned()?;
-        let mut bridge = VfsAsResolver(src);
         let mut injector = ZipInjector::new(&mut self.io, &self.meta)?;
-        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+        match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
                 self.guard.poison();
@@ -316,7 +314,7 @@ impl FsDriver for ZipFsDriver {
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
         let meta = ZipMeta::from_io(io)?;
-        let mut checker = crate::checker::ZipChecker::new(io, &meta);
+        let mut checker = ZipChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

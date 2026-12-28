@@ -13,7 +13,7 @@ use rimfs_core::testing::{
     assert_symlinks, file, file_with_attr,
 };
 #[cfg(feature = "std")]
-use rimfs_core::vfs::{StdVfs, VfsAsResolver};
+use rimfs_core::vfs::StdVfs;
 use rimio::{MemRimIO, RimRead, RimWrite, SliceRimIO};
 
 #[test]
@@ -110,12 +110,11 @@ fn test_iso_streaming_inject_from_std_resolver() {
     let mut disk_buf = alloc::vec![0u8; 200 * ISO_SECTOR_SIZE];
     let mut io = MemRimIO::new(&mut disk_buf);
     let mut std_vfs = StdVfs::new();
-    let mut resolver = VfsAsResolver(&mut std_vfs);
     let source = format!("{}/*", root.display());
 
     let mut injector = IsoInjector::new(&mut io, &meta).unwrap();
     let counts = injector
-        .inject_tree_from_resolver(&mut resolver, &source)
+        .inject_tree_from_vfs(&mut std_vfs, &source)
         .unwrap();
 
     assert_eq!(counts.dirs, 1);

@@ -94,7 +94,7 @@ impl VfsStat {
 
 /// Enriched directory entry returned by [`crate::vfs::FsVfs::read_dir_entries`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirEntry {
+pub struct VfsDirEntry {
     /// Immediate entry name (no path separators).
     pub name: String,
     pub stat: VfsStat,

@@ -22,7 +22,7 @@ use crate::core::meta::FsMeta;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::walker::{WalkerDataSource, walk_path};
 use crate::core::vfs::{
-    DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities,
+    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::FatMeta;
@@ -244,7 +244,7 @@ impl<IO: RimRead> FsVfs for FatVfs<IO> {
         Ok(names)
     }
 
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
+    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.ensure_readable()?;
         let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
         if !is_dir {
@@ -263,7 +263,7 @@ impl<IO: RimRead> FsVfs for FatVfs<IO> {
             } else {
                 VfsStat::new_file(entry.size() as u64, attr)
             };
-            out.push(DirEntry { name, stat });
+            out.push(VfsDirEntry { name, stat });
         }
         Ok(out)
     }

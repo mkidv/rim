@@ -10,12 +10,12 @@ use crate::allocator::ExtAllocator;
 use crate::constant::*;
 use crate::core::allocator::FsAllocator;
 use crate::core::injector::FsTreeInjector;
-use crate::core::resolver::attr::FileAttributes;
+use crate::core::resolver::attr::{FileAttributes, NodeKind};
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::utils::stream_copy::write_stream_to_run_list;
 use crate::core::vfs::{
-    AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, VfsAsResolver,
-    is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name,
+    AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, is_ancestor_or_same_dir,
+    normalize_vfs_path, split_parent_and_name,
 };
 use crate::injector::ExtInjector;
 use crate::resolver::ExtResolver;
@@ -472,7 +472,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
             self.write_block(child_blk, &child_buf)?;
 
             let mut dir_attr = attr.clone();
-            dir_attr.kind = crate::core::traits::NodeKind::Directory;
+            dir_attr.kind = NodeKind::Directory;
             let child_inode = self.build_inode_for_blocks(
                 &mut allocator,
                 &handle.blocks,
@@ -572,7 +572,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         self.batch_dirty = true;
         let res = (|| -> FsVfsResult<()> {
             let mut file_attr = attr.clone();
-            file_attr.kind = crate::core::traits::NodeKind::Regular;
+            file_attr.kind = NodeKind::Regular;
             let inode_obj =
                 self.build_inode_for_blocks(&mut allocator, &handle.blocks, size, 1, &file_attr)?;
             utils::write_inode(&mut self.io, &self.meta, new_ino, &inode_obj.to_bytes())?;
@@ -823,7 +823,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let used_dirs = allocator.load_existing(&mut self.io, &meta_copy)?;
 
         let mut sym_attr = attr.clone();
-        sym_attr.kind = crate::core::traits::NodeKind::Symlink;
+        sym_attr.kind = NodeKind::Symlink;
         let target_bytes = target.as_bytes();
         let target_len = target_bytes.len();
 
@@ -938,9 +938,8 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
                 "EXT batch import currently targets volume root '/'",
             ));
         }
-        let mut bridge = VfsAsResolver(src);
         let mut injector = ExtInjector::new(&mut self.io, &self.meta)?;
-        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+        match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
                 self.guard.poison();

@@ -19,6 +19,7 @@ use crate::types::*;
 use rimfs_core::errors::{FsInjectorError, FsInjectorResult};
 use rimfs_core::injector::FsTreeInjector;
 use rimfs_core::resolver::{FsNodeCounts, FsTreeResolver, attr::FileAttributes, node::FsNode};
+use rimfs_core::vfs::FsVfs;
 use rimio::{RimIO, RimRead};
 
 /// Serializes and writes `FsNode` trees into a complete ISO 9660 / Joliet / Rock Ridge / El Torito image.
@@ -764,6 +765,50 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
         }
         Ok(())
     }
+
+    fn stream_vfs_file_payloads(
+        &mut self,
+        src: &mut dyn FsVfs,
+        plan: &IsoLayoutPlan,
+    ) -> FsInjectorResult<()> {
+        let max_size = plan
+            .files
+            .iter()
+            .filter(|f| !f.is_symlink)
+            .map(|f| f.size)
+            .max()
+            .unwrap_or(0);
+        if max_size == 0 {
+            return Ok(());
+        }
+        let mut buf = vec![0u8; max_size.min(64 * 1024) as usize];
+        for planned_file in plan.files.iter().filter(|file| !file.is_symlink) {
+            if planned_file.size == 0 {
+                continue;
+            }
+            let source_path =
+                planned_file
+                    .source_path
+                    .as_deref()
+                    .ok_or(FsInjectorError::Invalid(
+                        "Missing VFS source path for planned ISO file",
+                    ))?;
+            let mut source = src.open_file(source_path)?;
+            let mut remaining = planned_file.size;
+            let mut src_off = 0;
+            let mut dst_off = planned_file.lba as u64 * ISO_SECTOR_SIZE as u64;
+
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                source.read_at(src_off, &mut buf[..to_read])?;
+                self.io.write_at(dst_off, &buf[..to_read])?;
+                dst_off += to_read as u64;
+                src_off += to_read as u64;
+                remaining -= to_read as u64;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
@@ -797,6 +842,18 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         self.stream_file_payloads(node, &plan)?;
         self.io.flush()?;
         Ok(())
+    }
+
+    fn inject_tree_from_vfs(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        let (plan, counts) = IsoLayoutPlan::build_from_vfs(src, path, self.meta)?;
+        self.write_plan(&plan)?;
+        self.stream_vfs_file_payloads(src, &plan)?;
+        self.io.flush()?;
+        Ok(counts)
     }
 
     fn inject_tree_from_resolver(

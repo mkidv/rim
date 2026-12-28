@@ -14,15 +14,16 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 use rimio::{RimIO, RimIOError, RimRead};
 
+use crate::checker::NtfsChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
 use crate::core::resolver::FsTreeResolver;
 use crate::core::vfs::{
-    DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities,
+    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::NtfsMeta;
-use crate::resolver::NtfsResolver;
+use crate::resolver::{NtfsResolver, NtfsStreamSpec};
 
 /// Unified generic NTFS 3.1 VFS structure.
 ///
@@ -124,13 +125,13 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
         Ok(resolver.read_dir(path)?)
     }
 
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
+    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.guard.ensure_not_poisoned()?;
         let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
         let raw = resolver.stat_dir_entries(path)?;
         Ok(raw
             .into_iter()
-            .map(|(name, attr, size)| DirEntry {
+            .map(|(name, attr, size)| VfsDirEntry {
                 name,
                 stat: VfsStat { size, attr },
             })
@@ -144,11 +145,9 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
             resolver.file_stream_spec(path)?
         };
         match spec {
-            crate::resolver::NtfsStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
-            crate::resolver::NtfsStreamSpec::Resident(bytes) => {
-                Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
-            }
-            crate::resolver::NtfsStreamSpec::NonResident {
+            NtfsStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
+            NtfsStreamSpec::Resident(bytes) => Ok(Box::new(rimio::prelude::VecRimIO::new(bytes))),
+            NtfsStreamSpec::NonResident {
                 extents,
                 total_size,
             } => Ok(Box::new(rimio::extent::ExtentRimRead::new(
@@ -215,7 +214,7 @@ impl FsDriver for NtfsFsDriver {
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
         let meta = NtfsMeta::from_io(io)?;
-        let mut checker = crate::checker::NtfsChecker::new(io, &meta);
+        let mut checker = NtfsChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

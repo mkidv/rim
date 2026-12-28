@@ -23,9 +23,10 @@ use crate::core::allocator::FsAllocator;
 use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
+use crate::core::utils::stream_copy::write_stream_to_run_list;
 use crate::core::vfs::{
-    AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, VfsAsResolver,
-    is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name,
+    AbortOutcome, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, is_ancestor_or_same_dir,
+    normalize_vfs_path, split_parent_and_name,
 };
 use crate::injector::NtfsInjector;
 use crate::mft::{self, MftAllocator, parse_mft_reference, system_file_mft_reference};
@@ -650,13 +651,9 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
             let handle = allocator
                 .allocate(&mut self.io, clusters)
                 .map_err(FsVfsError::from)?;
-            if let Err(e) = crate::core::utils::stream_copy::write_stream_to_run_list(
-                &mut self.io,
-                &self.meta,
-                source,
-                &handle.runs,
-                size,
-            ) {
+            if let Err(e) =
+                write_stream_to_run_list(&mut self.io, &self.meta, source, &handle.runs, size)
+            {
                 for r in handle.runs.iter() {
                     let _ = allocator.free_range(&mut self.io, r.start, r.length);
                 }
@@ -1092,9 +1089,8 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
                 "NTFS batch import currently targets volume root '/'",
             ));
         }
-        let mut bridge = VfsAsResolver(src);
         let mut injector = NtfsInjector::new(&mut self.io, &self.meta)?;
-        match injector.inject_tree_from_resolver(&mut bridge, src_path) {
+        match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
             Err(e) => {
                 self.guard.poison();

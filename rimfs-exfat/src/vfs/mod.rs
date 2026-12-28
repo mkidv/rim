@@ -15,13 +15,14 @@ use std::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};
 use rimio::{RimIO, RimIOError, RimRead, run::RunList};
 
 use crate::allocator::ExFatHandle;
+use crate::checker::ExFatChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::cursor::ClusterCursor;
 use crate::core::errors::FsError;
 use crate::core::meta::FsMeta;
 use crate::core::resolver::{FileAttributes, FsTreeResolver};
 use crate::core::vfs::{
-    DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities,
+    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExFatMeta;
@@ -180,7 +181,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
         Ok(resolver.read_dir(path)?)
     }
 
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
+    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.ensure_readable()?;
         let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
         let entries = resolver.read_dir_entries_raw(path)?;
@@ -193,7 +194,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
             } else {
                 VfsStat::new_file(entry.size() as u64, attr)
             };
-            out.push(DirEntry { name, stat });
+            out.push(VfsDirEntry { name, stat });
         }
         Ok(out)
     }
@@ -304,7 +305,7 @@ impl FsDriver for ExFatFsDriver {
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
         let meta = ExFatMeta::from_io(io)?;
-        let mut checker = crate::checker::ExFatChecker::new(io, &meta);
+        let mut checker = ExFatChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }

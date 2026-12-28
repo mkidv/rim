@@ -14,11 +14,12 @@ use std::{boxed::Box, string::String, vec::Vec};
 
 use rimio::{RimIO, RimIOError, RimRead};
 
+use crate::checker::ExtChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
 use crate::core::resolver::FsTreeResolver;
 use crate::core::vfs::{
-    DirEntry, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities,
+    FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExtMeta;
@@ -133,13 +134,13 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
         Ok(resolver.read_dir(path)?)
     }
 
-    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<DirEntry>> {
+    fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.guard.ensure_not_poisoned()?;
         let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
         let raw = resolver.stat_dir_entries(path)?;
         Ok(raw
             .into_iter()
-            .map(|(name, attr, size)| DirEntry {
+            .map(|(name, attr, size)| VfsDirEntry {
                 name,
                 stat: VfsStat { size, attr },
             })
@@ -232,7 +233,7 @@ impl FsDriver for ExtFsDriver {
     fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
         use crate::core::checker::FsChecker;
         let meta = ExtMeta::from_io(io)?;
-        let mut checker = crate::checker::ExtChecker::new(io, &meta);
+        let mut checker = ExtChecker::new(io, &meta);
         Ok(checker.check_all()?)
     }
 }
