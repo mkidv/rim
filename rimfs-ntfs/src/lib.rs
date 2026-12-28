@@ -28,6 +28,7 @@ mod tests;
 pub mod types;
 pub mod upcase;
 pub(crate) mod utils;
+pub mod vfs;
 pub mod view;
 
 pub use utils::apply_usa_fixup;
@@ -42,6 +43,7 @@ pub mod traits {
     pub use super::meta::NtfsMeta;
     pub use super::mft::{MftAllocator, MftHandle};
     pub use super::resolver::NtfsResolver;
+    pub use super::vfs::{NtfsFsDriver, NtfsVfs};
 }
 
 pub mod prelude {

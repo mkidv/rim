@@ -18,6 +18,7 @@ mod layout;
 mod meta;
 mod resolver;
 pub mod types;
+pub mod vfs;
 
 pub use allocator::IsoAllocator;
 pub use checker::{IsoChecker, IsoCheckerOptions};
@@ -27,6 +28,7 @@ pub use injector::IsoInjector;
 pub use meta::IsoMeta;
 pub use resolver::{ElToritoBootEntry, IsoResolvedEntry, IsoResolver};
 pub use types::{ISO_SECTOR_SIZE, IsoHandle};
+pub use vfs::{IsoFsDriver, IsoVfs};
 
 pub mod traits {
     pub use super::allocator::IsoAllocator;

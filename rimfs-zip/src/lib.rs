@@ -17,6 +17,7 @@ mod injector;
 mod meta;
 mod resolver;
 pub mod types;
+pub mod vfs;
 
 pub use allocator::ZipAllocator;
 pub use checker::{ZipChecker, ZipCheckerOptions};
@@ -26,6 +27,7 @@ pub use injector::ZipInjector;
 pub use meta::ZipMeta;
 pub use resolver::ZipResolver;
 pub use types::{ZipEntry, ZipHandle};
+pub use vfs::{ZipFsDriver, ZipVfs};
 
 pub mod traits {
     pub use super::allocator::ZipAllocator;

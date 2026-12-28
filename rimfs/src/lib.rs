@@ -38,3 +38,8 @@ pub use rimfs_zip as zip;
 
 #[cfg(feature = "iso")]
 pub use rimfs_iso as iso;
+
+#[cfg(feature = "alloc")]
+pub mod vfs;
+#[cfg(feature = "alloc")]
+pub use vfs::default_registry;

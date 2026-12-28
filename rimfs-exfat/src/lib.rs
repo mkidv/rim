@@ -26,6 +26,7 @@ pub mod types;
 mod upcase;
 #[allow(dead_code)]
 pub(crate) mod utils;
+pub mod vfs;
 
 pub mod traits {
     pub use super::allocator::{ExFatAllocator, ExFatHandle};
@@ -35,6 +36,7 @@ pub mod traits {
     pub use super::injector::ExFatInjector;
     pub use super::meta::ExFatMeta;
     pub use super::resolver::ExFatResolver;
+    pub use super::vfs::{ExFatFsDriver, ExFatVfs};
 }
 
 pub mod prelude {

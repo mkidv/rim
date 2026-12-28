@@ -16,6 +16,7 @@ mod injector;
 mod meta;
 mod resolver;
 pub mod types;
+pub mod vfs;
 
 pub use checker::{TarChecker, TarCheckerOptions};
 pub use filesystem::Tar;
@@ -24,6 +25,7 @@ pub use injector::TarInjector;
 pub use meta::TarMeta;
 pub use resolver::TarResolver;
 pub use types::{TAR_BLOCK_SIZE, TarEntry, TarHandle};
+pub use vfs::{TarFsDriver, TarVfs};
 
 pub mod traits {
     pub use super::checker::{TarChecker, TarCheckerOptions};

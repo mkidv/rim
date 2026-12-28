@@ -23,6 +23,7 @@ mod meta;
 mod resolver;
 pub mod types;
 pub(crate) mod utils;
+pub mod vfs;
 
 pub mod traits {
     pub use super::allocator::{ExtAllocator, ExtHandle};
@@ -32,6 +33,7 @@ pub mod traits {
     pub use super::injector::ExtInjector;
     pub use super::meta::{ExtFeatureSet, ExtMeta};
     pub use super::resolver::ExtResolver;
+    pub use super::vfs::{ExtFsDriver, ExtVfs};
 }
 
 pub mod prelude {
