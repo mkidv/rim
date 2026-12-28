@@ -26,7 +26,7 @@ pub mod transfer;
 #[cfg(feature = "alloc")]
 pub use error::{DiskError, DiskResult};
 #[cfg(feature = "alloc")]
-pub use session::{DiskSession, PartitionSummary, SessionMode};
+pub use session::{DEFAULT_SANDBOX_MAX_BYTES, DiskSession, PartitionSummary, SessionMode};
 #[cfg(feature = "alloc")]
 pub use transfer::copy_between_sessions;
 #[cfg(feature = "std")]

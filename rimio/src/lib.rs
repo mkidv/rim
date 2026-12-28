@@ -56,7 +56,10 @@ pub mod prelude {
     pub use super::mem::{BoundedRimIO, MemRimIO, SliceRimIO};
     pub use super::run::*;
     #[cfg(feature = "alloc")]
-    pub use super::sparse::{OverlayRimIO, PagedOverlayRimIO, PagedSparseRimIO, SparseRimIO};
+    pub use super::sparse::{
+        BorrowedOverlayRimIO, DEFAULT_SPARSE_PAGE_SIZE, OverlayRimIO, PagedOverlayRimIO,
+        PagedSparseRimIO, SparseRimIO,
+    };
     pub use super::stats::*;
     pub use super::utils::*;
 

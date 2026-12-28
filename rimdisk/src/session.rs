@@ -8,6 +8,7 @@ use alloc::{
     collections::BTreeMap,
     format,
     string::{String, ToString},
+    vec,
     vec::Vec,
 };
 #[cfg(feature = "std")]
@@ -17,6 +18,7 @@ use std::{
     fs::{File, OpenOptions},
     path::{Path, PathBuf},
     string::String,
+    vec,
     vec::Vec,
 };
 
@@ -24,14 +26,19 @@ use rimfs::core::checker::VerifyReport;
 use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::vfs::{FsRegistry, FsVfs, FsVfsMut, VfsDirEntry, VfsStat};
 use rimimg::{ImageFormat, open_image_io, open_image_read_io};
-use rimio::prelude::{BoundedRimIO, RimIO, RimRead, SliceRimIO};
+use rimio::prelude::{
+    BorrowedOverlayRimIO, BoundedRimIO, DEFAULT_SPARSE_PAGE_SIZE, RimIO, RimRead, SliceRimIO,
+};
 #[cfg(feature = "std")]
 use rimio::prelude::{FileRimIO, ReadOnlyFileRimIO};
 use rimpart::scan_disk_with_sector;
 use rimpart::scanner::{DiskInfo, PartitionInfo};
 
 use crate::error::{DiskError, DiskResult};
-use crate::io::{BoundedRimRead, OwnedMemRimIO, SANDBOX_PAGE_SIZE, SessionSandboxIO};
+use crate::io::{BoundedRimRead, OwnedMemRimIO};
+
+/// Default upper bound for in-memory sandbox dirty pages (64 MiB).
+pub const DEFAULT_SANDBOX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Access mode for opening a [`DiskSession`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,7 @@ pub struct PartitionSummary {
 }
 
 enum SessionBackend {
+    Memory(OwnedMemRimIO),
     ReadOnly(Box<dyn RimRead>),
     ReadWrite(Box<dyn RimIO>),
 }
@@ -65,6 +73,7 @@ enum SessionBackend {
 impl SessionBackend {
     fn as_read_mut(&mut self) -> &mut dyn RimRead {
         match self {
+            Self::Memory(m) => m,
             Self::ReadOnly(r) => r.as_mut(),
             Self::ReadWrite(rw) => rw.as_mut(),
         }
@@ -72,14 +81,28 @@ impl SessionBackend {
 
     fn as_io_mut(&mut self) -> Option<&mut dyn RimIO> {
         match self {
+            Self::Memory(m) => Some(m),
             Self::ReadOnly(_) => None,
             Self::ReadWrite(rw) => Some(rw.as_mut()),
         }
     }
 }
 
+fn auto_scan_disk(io: &mut dyn RimRead) -> Option<DiskInfo> {
+    // Try standard 512-byte sectors first, then 4096-byte (4Kn) Advanced Format sectors.
+    for sector_size in [512u64, 4096u64] {
+        if let Ok(info) = scan_disk_with_sector(io, sector_size)
+            && !info.partitions.is_empty()
+        {
+            return Some(info);
+        }
+    }
+    None
+}
+
 /// Portable disk image session encapsulating container format, partition table,
-/// access mode, persistent sandbox overlay, poison tracking, and modular [`FsRegistry`].
+/// access mode, bounded persistent sandbox overlay (backed by `rimio::BorrowedOverlayRimIO`),
+/// poison tracking, and modular [`FsRegistry`].
 pub struct DiskSession {
     backend: SessionBackend,
     #[cfg(feature = "std")]
@@ -93,13 +116,34 @@ pub struct DiskSession {
     registry: FsRegistry,
     hint: Option<String>,
     sandbox_pages: BTreeMap<u64, Box<[u8]>>,
+    sandbox_max_bytes: Option<u64>,
     poisoned: bool,
 }
 
 impl DiskSession {
     /// Creates a session directly from an owned in-memory `Vec<u8>` buffer (`ReadOnly`, `ReadWrite`, or `Sandbox`).
+    ///
+    /// Use [`DiskSession::into_vec`] or [`DiskSession::export_logical_bytes`] to retrieve the modified image.
     pub fn from_vec(bytes: Vec<u8>, mode: SessionMode, hint: Option<String>) -> DiskResult<Self> {
-        Self::from_io(Box::new(OwnedMemRimIO::new(bytes)), mode, hint)
+        Self::from_vec_with_registry(bytes, mode, hint, rimfs::default_registry())
+    }
+
+    /// Creates an in-memory `Vec<u8>` session with a custom [`FsRegistry`].
+    pub fn from_vec_with_registry(
+        bytes: Vec<u8>,
+        mode: SessionMode,
+        hint: Option<String>,
+        registry: FsRegistry,
+    ) -> DiskResult<Self> {
+        Self::init(
+            SessionBackend::Memory(OwnedMemRimIO::new(bytes)),
+            #[cfg(feature = "std")]
+            None,
+            "<memory>".to_string(),
+            mode,
+            hint,
+            registry,
+        )
     }
 
     /// Creates a session from any read-only [`RimRead`] backend (`ReadOnly` or `Sandbox` mode).
@@ -160,7 +204,7 @@ impl DiskSession {
     }
 
     /// Opens a host image file in the requested [`SessionMode`], detects its container format,
-    /// and scans its partition table.
+    /// and scans its partition table (512-byte and 4096-byte sectors).
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>, mode: SessionMode) -> DiskResult<Self> {
         Self::open_with_registry(path, mode, rimfs::default_registry())
@@ -209,9 +253,7 @@ impl DiskSession {
             let mut img_io = open_image_read_io(backend.as_read_mut())?;
             let format = img_io.format();
             let logical_len = img_io.total_size().unwrap_or(backing_size);
-            let scan = scan_disk_with_sector(&mut img_io, 512)
-                .ok()
-                .filter(|s| !s.partitions.is_empty());
+            let scan = auto_scan_disk(&mut img_io);
             (format, logical_len, scan)
         };
 
@@ -228,8 +270,71 @@ impl DiskSession {
             registry,
             hint,
             sandbox_pages: BTreeMap::new(),
+            sandbox_max_bytes: Some(DEFAULT_SANDBOX_MAX_BYTES),
             poisoned: false,
         })
+    }
+
+    /// Configures an explicit upper bound in bytes for dirty sandbox pages (`None` = unlimited).
+    pub fn with_sandbox_limit(mut self, max_bytes: Option<u64>) -> Self {
+        self.sandbox_max_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the upper bound in bytes for dirty sandbox pages (`None` = unlimited).
+    pub fn set_sandbox_limit(&mut self, max_bytes: Option<u64>) {
+        self.sandbox_max_bytes = max_bytes;
+    }
+
+    /// Returns the configured sandbox memory limit in bytes, if any.
+    #[inline]
+    pub fn sandbox_limit(&self) -> Option<u64> {
+        self.sandbox_max_bytes
+    }
+
+    /// Re-scans the partition table using an explicit logical sector size (e.g. `512`, `2048`, `4096`).
+    pub fn rescan_with_sector_size(&mut self, sector_size: u64) -> DiskResult<()> {
+        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
+        self.scan = scan_disk_with_sector(&mut img_io, sector_size)
+            .ok()
+            .filter(|s| !s.partitions.is_empty());
+        Ok(())
+    }
+
+    /// Consumes a session created with [`DiskSession::from_vec`] and returns the underlying `Vec<u8>`.
+    ///
+    /// In `Sandbox` mode with dirty pages on a `Raw` image, returns the materialized logical image
+    /// including all sandbox modifications.
+    pub fn into_vec(mut self) -> DiskResult<Vec<u8>> {
+        if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
+            return self.export_logical_bytes();
+        }
+        match self.backend {
+            SessionBackend::Memory(mem) => Ok(mem.into_vec()),
+            _ => Err(DiskError::Unsupported(
+                "into_vec is only supported for sessions created via DiskSession::from_vec",
+            )),
+        }
+    }
+
+    /// Exports the full logical disk image bytes (applying any dirty sandbox overlay pages).
+    pub fn export_logical_bytes(&mut self) -> DiskResult<Vec<u8>> {
+        self.ensure_not_poisoned()?;
+        let len = usize::try_from(self.logical_len)
+            .map_err(|_| DiskError::Unsupported("Logical image exceeds addressable memory"))?;
+        let mut out = vec![0u8; len];
+        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
+        if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
+            let mut overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                &mut img_io,
+                self.logical_len,
+                &mut self.sandbox_pages,
+            );
+            overlay.read_at(0, &mut out)?;
+        } else {
+            img_io.read_at(0, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// Returns `true` if a previous write mutation poisoned the active volume state.
@@ -269,7 +374,7 @@ impl DiskSession {
 
     #[inline]
     pub fn sandbox_dirty_bytes(&self) -> usize {
-        self.sandbox_pages.len() * SANDBOX_PAGE_SIZE
+        self.sandbox_pages.len() * DEFAULT_SPARSE_PAGE_SIZE
     }
 
     /// Discards all dirty in-memory sandbox overlay pages and clears `Poisoned` in `Sandbox` mode.
@@ -292,6 +397,11 @@ impl DiskSession {
     #[inline]
     pub fn logical_len(&self) -> u64 {
         self.logical_len
+    }
+
+    #[inline]
+    pub fn sector_size(&self) -> u64 {
+        self.scan.as_ref().map(|s| s.sector_size).unwrap_or(512)
     }
 
     #[inline]
@@ -474,9 +584,14 @@ impl DiskSession {
 
         let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
         let mut vfs = if self.mode == SessionMode::Sandbox {
-            let sandbox_io =
-                SessionSandboxIO::new(&mut img_io, &mut self.sandbox_pages, offset, len);
-            self.registry.open_read(Box::new(sandbox_io), hint)?
+            let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                &mut img_io,
+                self.logical_len,
+                &mut self.sandbox_pages,
+            )
+            .with_max_bytes(self.sandbox_max_bytes);
+            let bounded = BoundedRimIO::new(overlay, offset, len);
+            self.registry.open_read(Box::new(bounded), hint)?
         } else {
             let bounded = BoundedRimRead::new(&mut img_io, offset, len);
             self.registry.open_read(Box::new(bounded), hint)?
@@ -515,9 +630,14 @@ impl DiskSession {
             }
             SessionMode::Sandbox => {
                 let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-                let sandbox_io =
-                    SessionSandboxIO::new(&mut img_io, &mut self.sandbox_pages, offset, len);
-                let mut vfs = self.registry.open_mut(Box::new(sandbox_io), hint)?;
+                let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                    &mut img_io,
+                    self.logical_len,
+                    &mut self.sandbox_pages,
+                )
+                .with_max_bytes(self.sandbox_max_bytes);
+                let bounded = BoundedRimIO::new(overlay, offset, len);
+                let mut vfs = self.registry.open_mut(Box::new(bounded), hint)?;
                 let res = f(vfs.as_mut());
                 if vfs.is_poisoned() {
                     self.poisoned = true;
@@ -538,9 +658,14 @@ impl DiskSession {
         };
         let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
         if self.mode == SessionMode::Sandbox {
-            let mut sandbox_io =
-                SessionSandboxIO::new(&mut img_io, &mut self.sandbox_pages, offset, len);
-            Ok(self.registry.check(&mut sandbox_io, hint)?)
+            let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                &mut img_io,
+                self.logical_len,
+                &mut self.sandbox_pages,
+            )
+            .with_max_bytes(self.sandbox_max_bytes);
+            let mut bounded = BoundedRimIO::new(overlay, offset, len);
+            Ok(self.registry.check(&mut bounded, hint)?)
         } else {
             let mut bounded = BoundedRimRead::new(&mut img_io, offset, len);
             Ok(self.registry.check(&mut bounded, hint)?)

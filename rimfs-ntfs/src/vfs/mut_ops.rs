@@ -20,6 +20,7 @@ use crate::constant::{
     MFT_RECORD_ROOT, MFT_RECORD_USNJRNL, NTFS_INDX_SIGNATURE, SECURITY_ID_EVERYONE,
 };
 use crate::core::allocator::FsAllocator;
+use crate::core::errors::FsAllocatorError;
 use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
@@ -648,14 +649,26 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
         } else {
             let clusters = size.div_ceil(self.meta.bytes_per_cluster as u64);
             let alloc_sz = clusters * self.meta.bytes_per_cluster as u64;
-            let handle = allocator
-                .allocate(&mut self.io, clusters)
-                .map_err(FsVfsError::from)?;
+            let handle = allocator.allocate(&mut self.io, clusters).map_err(|e| {
+                if matches!(e, FsAllocatorError::IO(_)) {
+                    self.guard.poison();
+                }
+                FsVfsError::from(e)
+            })?;
             if let Err(e) =
                 write_stream_to_run_list(&mut self.io, &self.meta, source, &handle.runs, size)
             {
+                let mut rollback_ok = true;
                 for r in handle.runs.iter() {
-                    let _ = allocator.free_range(&mut self.io, r.start, r.length);
+                    if allocator
+                        .free_range(&mut self.io, r.start, r.length)
+                        .is_err()
+                    {
+                        rollback_ok = false;
+                    }
+                }
+                if !rollback_ok {
+                    self.guard.poison();
                 }
                 return Err(FsVfsError::IO(e));
             }

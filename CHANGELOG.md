@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 *   **Portable Disk Session Crate (`rimdisk`)**:
     *   Add new `no_std + alloc` crate `rimdisk` (with optional `std` host file constructors) providing `DiskSession` over any `RimRead`/`RimIO` backend, persistent in-memory 4 KiB sandbox overlay (`SessionMode::Sandbox` + `discard_sandbox`), `Poisoned` state propagation, ergonomic VFS shortcuts, and high-level transfer helpers (`copy_between_sessions`, `copy_from_host`, `copy_to_host`).
 *   **Interactive CRUD & Batch Mode Across All Engines**:
-    *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch transactions (`begin_batch` / `commit_batch` / `abort_batch`), block/cluster/inode/MFT record deallocation, and poison-state safety.
+    *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch mode (`begin_batch` / `commit_batch` / `abort_batch` with best-effort rollback reporting `AbortOutcome::RolledBack` vs `Poisoned` when writes have already hit storage), block/cluster/inode/MFT record deallocation, and poison-state safety.
     *   **TAR / ZIP / ISO 9660**: Streaming create-only `FsVfsMut` batch authoring (`new_mut`).
 *   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
     *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands backed by `rimdisk::DiskSession`.

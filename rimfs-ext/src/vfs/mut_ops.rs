@@ -9,6 +9,7 @@ use super::ExtVfs;
 use crate::allocator::ExtAllocator;
 use crate::constant::*;
 use crate::core::allocator::FsAllocator;
+use crate::core::errors::FsAllocatorError;
 use crate::core::injector::FsTreeInjector;
 use crate::core::resolver::attr::{FileAttributes, NodeKind};
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
@@ -548,7 +549,12 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let blocks_needed = size.div_ceil(self.meta.block_size as u64);
         let handle = allocator
             .allocate(&mut self.io, blocks_needed)
-            .map_err(FsVfsError::from)?;
+            .map_err(|e| {
+                if matches!(e, FsAllocatorError::IO(_)) {
+                    self.guard.poison();
+                }
+                FsVfsError::from(e)
+            })?;
         let new_ino = handle.inode;
 
         // Stream content BEFORE modifying directory so source errors leave old file intact
@@ -562,10 +568,17 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
                 .into_iter()
                 .map(|b| b as u64)
                 .collect::<Vec<_>>();
-            let _ = allocator.blocks.free_blocks(&mut self.io, &allocated);
-            let _ = allocator
-                .meta
-                .free_metadata_id(&mut self.io, &self.meta, new_ino);
+            let rollback_ok = allocator
+                .blocks
+                .free_blocks(&mut self.io, &allocated)
+                .is_ok()
+                && allocator
+                    .meta
+                    .free_metadata_id(&mut self.io, &self.meta, new_ino)
+                    .is_ok();
+            if !rollback_ok {
+                self.guard.poison();
+            }
             return Err(FsVfsError::IO(e));
         }
 
@@ -834,7 +847,12 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         };
         let handle = allocator
             .allocate(&mut self.io, blocks_needed)
-            .map_err(FsVfsError::from)?;
+            .map_err(|e| {
+                if matches!(e, FsAllocatorError::IO(_)) {
+                    self.guard.poison();
+                }
+                FsVfsError::from(e)
+            })?;
         let sym_ino = handle.inode;
         self.batch_dirty = true;
 

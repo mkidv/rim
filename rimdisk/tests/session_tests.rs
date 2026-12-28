@@ -228,3 +228,116 @@ fn host_file_session_open_and_host_transfers() {
         b"from host"
     );
 }
+
+#[test]
+fn disk_session_from_vec_into_vec_and_sandbox_export() {
+    // 1. RW mode: into_vec() returns the modified backing buffer directly
+    let bytes = make_fat32_bytes(33 * 1024 * 1024, "EXPORT");
+    let mut rw_session = DiskSession::from_vec(bytes, SessionMode::ReadWrite, None).unwrap();
+    rw_session
+        .write_file_bytes(
+            None,
+            "/persisted.txt",
+            b"saved in vec",
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+    let exported = rw_session.into_vec().unwrap();
+
+    let mut reopened = DiskSession::from_vec(exported, SessionMode::ReadOnly, None).unwrap();
+    assert_eq!(
+        reopened.read_file(None, "/persisted.txt").unwrap(),
+        b"saved in vec"
+    );
+
+    // 2. Sandbox mode: into_vec() materializes dirty overlay pages into the exported image
+    let base = make_fat32_bytes(33 * 1024 * 1024, "SBX_EXP");
+    let mut sbx = DiskSession::from_vec(base, SessionMode::Sandbox, None).unwrap();
+    sbx.write_file_bytes(
+        None,
+        "/sandboxed.txt",
+        b"from overlay",
+        &FileAttributes::new_file(),
+        false,
+    )
+    .unwrap();
+    let materialized = sbx.into_vec().unwrap();
+
+    let mut verify = DiskSession::from_vec(materialized, SessionMode::ReadOnly, None).unwrap();
+    assert_eq!(
+        verify.read_file(None, "/sandboxed.txt").unwrap(),
+        b"from overlay"
+    );
+}
+
+#[test]
+fn disk_session_sandbox_respects_memory_limit() {
+    let bytes = make_fat32_bytes(33 * 1024 * 1024, "LIMIT");
+    let mut session = DiskSession::from_vec(bytes, SessionMode::Sandbox, None)
+        .unwrap()
+        .with_sandbox_limit(Some(8192)); // 2 pages max
+
+    let big_payload = vec![0xABu8; 64 * 1024];
+    let err = session
+        .write_file_bytes(
+            None,
+            "/too_big.bin",
+            &big_payload,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DiskError::Vfs(_)));
+    assert!(session.sandbox_dirty_bytes() <= 8192);
+    // File was not created and volume remains clean
+    assert!(matches!(
+        session.stat(None, "/too_big.bin"),
+        Err(DiskError::Vfs(_))
+    ));
+    assert!(!session.check_partition(None).unwrap().has_error());
+
+    // Discarding sandbox clears pages cleanly
+    session.discard_sandbox().unwrap();
+    assert!(!session.is_poisoned());
+    assert_eq!(session.sandbox_dirty_pages(), 0);
+}
+
+#[test]
+fn disk_session_auto_detects_4096_byte_gpt_sector_size() {
+    use rimpart::{gpt, guids, mbr};
+
+    const SECTOR_SIZE: u64 = 4096;
+    const TOTAL_SECTORS: u64 = 1024; // 4 MiB disk with 4Kn sectors
+    let mut buf = vec![0u8; (SECTOR_SIZE * TOTAL_SECTORS) as usize];
+    {
+        let mut io = MemRimIO::new(&mut buf);
+        mbr::write_mbr_protective(&mut io, TOTAL_SECTORS).unwrap();
+        let part = gpt::GptEntry::new(
+            guids::GPT_PARTITION_TYPE_LINUX,
+            [0x11; 16],
+            256,
+            768,
+            0,
+            "DATA_4K",
+        );
+        gpt::write_gpt_from_entries_with_sector(
+            &mut io,
+            &[part],
+            SECTOR_SIZE,
+            TOTAL_SECTORS,
+            [0x42; 16],
+        )
+        .unwrap();
+    }
+
+    let session = DiskSession::from_vec(buf, SessionMode::ReadOnly, None).unwrap();
+    assert!(session.is_partitioned());
+    assert_eq!(session.sector_size(), 4096);
+    assert_eq!(session.partition_count(), 1);
+    assert_eq!(session.raw_partitions()[0].name, "DATA_4K");
+    assert_eq!(
+        session.resolve_partition_bounds(Some(1)).unwrap().0,
+        256 * 4096
+    );
+}

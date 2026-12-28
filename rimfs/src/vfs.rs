@@ -518,4 +518,225 @@ mod tests {
         vfs.commit_batch().unwrap();
         assert_eq!(vfs.read_file("/a.txt").unwrap(), b"v1");
     }
+
+    struct WriteFaultIO<IO> {
+        inner: IO,
+        fail_on_write: usize,
+        write_count: usize,
+        triggered: bool,
+    }
+
+    impl<IO> WriteFaultIO<IO> {
+        fn new(inner: IO, fail_on_write: usize) -> Self {
+            Self {
+                inner,
+                fail_on_write,
+                write_count: 0,
+                triggered: false,
+            }
+        }
+    }
+
+    impl<IO: rimio::RimRead> rimio::RimRead for WriteFaultIO<IO> {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> rimio::RimIOResult {
+            self.inner.read_at(offset, buf)
+        }
+
+        fn total_size(&mut self) -> rimio::RimIOResult<u64> {
+            self.inner.total_size()
+        }
+    }
+
+    impl<IO: rimio::RimWrite> rimio::RimWrite for WriteFaultIO<IO> {
+        fn write_at(&mut self, offset: u64, data: &[u8]) -> rimio::RimIOResult {
+            if self.triggered || self.write_count == self.fail_on_write {
+                self.triggered = true;
+                return Err(rimio::RimIOError::Other("Injected write failure"));
+            }
+            self.write_count += 1;
+            self.inner.write_at(offset, data)
+        }
+
+        fn flush(&mut self) -> rimio::RimIOResult {
+            if self.triggered {
+                return Err(rimio::RimIOError::Other("Injected flush failure"));
+            }
+            self.inner.flush()
+        }
+    }
+
+    impl<IO: rimio::RimIO> rimio::RimIO for WriteFaultIO<IO> {
+        fn set_offset(&mut self, offset: u64) -> u64 {
+            self.inner.set_offset(offset)
+        }
+
+        fn partition_offset(&self) -> u64 {
+            self.inner.partition_offset()
+        }
+    }
+
+    #[test]
+    fn vfs_mut_write_fault_injection_poisons_all_mutable_engines() {
+        use crate::core::vfs::{FsVfsError, MutationState};
+
+        let payload = vec![0x5Au8; 16 * 1024];
+
+        let assert_rw_poisoned = |name: &str, vfs: &mut dyn FsVfsMut| {
+            let mut reader = SliceRimIO::new(&payload);
+            let res = vfs.write_file(
+                "/faulted.bin",
+                &mut reader,
+                payload.len() as u64,
+                &FileAttributes::new_file(),
+                false,
+            );
+            assert!(res.is_err(), "{name}: expected injected write error");
+            assert!(
+                vfs.is_poisoned(),
+                "{name}: VFS must be poisoned after mid-write I/O failure"
+            );
+            assert_eq!(
+                vfs.mutation_state(),
+                MutationState::Poisoned,
+                "{name}: mutation_state must be Poisoned"
+            );
+            assert_eq!(
+                vfs.create_dir("/after_poison", &FileAttributes::new_dir()),
+                Err(FsVfsError::Poisoned),
+                "{name}: subsequent create_dir must return Poisoned"
+            );
+            assert_eq!(
+                vfs.sync(),
+                Err(FsVfsError::Poisoned),
+                "{name}: subsequent sync must return Poisoned"
+            );
+        };
+
+        let assert_archive_poisoned = |name: &str, vfs: &mut dyn FsVfsMut| {
+            let mut tree = FsNode::Container {
+                children: vec![FsNode::File {
+                    name: "faulted.bin".into(),
+                    source: Box::new(SliceRimIO::new(&payload)),
+                    attr: FileAttributes::new_file(),
+                }],
+                attr: FileAttributes::new_dir(),
+            };
+            let res = vfs.import_node(&mut tree, "/");
+            assert!(res.is_err(), "{name}: expected injected write error");
+            assert!(
+                vfs.is_poisoned(),
+                "{name}: archive VFS must be poisoned after write failure"
+            );
+            assert_eq!(
+                vfs.mutation_state(),
+                MutationState::Poisoned,
+                "{name}: mutation_state must be Poisoned"
+            );
+            let mut tree2 = FsNode::Container {
+                children: vec![],
+                attr: FileAttributes::new_dir(),
+            };
+            assert_eq!(
+                vfs.import_node(&mut tree2, "/"),
+                Err(FsVfsError::Poisoned),
+                "{name}: subsequent import_node must return Poisoned"
+            );
+        };
+
+        // Test both first-write failure (0) and mid-mutation failure (1) across all 7 engines
+        for fail_on_write in [0usize, 1usize] {
+            #[cfg(feature = "fat")]
+            {
+                let meta = crate::fat::FatMeta::new_fat32(33 * 1024 * 1024, Some("FF")).unwrap();
+                let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+                crate::fat::FatFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                    .format(false)
+                    .unwrap();
+                let mut vfs = crate::fat::FatVfs::open_mut(WriteFaultIO::new(
+                    MemRimIO::new(&mut buf),
+                    fail_on_write,
+                ))
+                .unwrap();
+                assert_rw_poisoned("FAT32", &mut vfs);
+            }
+
+            #[cfg(feature = "exfat")]
+            {
+                let meta = crate::exfat::ExFatMeta::new(8 * 1024 * 1024, Some("EF")).unwrap();
+                let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+                crate::exfat::ExFatFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                    .format(false)
+                    .unwrap();
+                let mut vfs = crate::exfat::ExFatVfs::open_mut(WriteFaultIO::new(
+                    MemRimIO::new(&mut buf),
+                    fail_on_write,
+                ))
+                .unwrap();
+                assert_rw_poisoned("exFAT", &mut vfs);
+            }
+
+            #[cfg(feature = "ext")]
+            {
+                let meta = crate::ext::ExtMeta::new(4 * 1024 * 1024, Some("XF")).unwrap();
+                let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+                crate::ext::ExtFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                    .format(false)
+                    .unwrap();
+                let mut vfs = crate::ext::ExtVfs::open_mut(WriteFaultIO::new(
+                    MemRimIO::new(&mut buf),
+                    fail_on_write,
+                ))
+                .unwrap();
+                assert_rw_poisoned("EXT4", &mut vfs);
+            }
+
+            #[cfg(feature = "ntfs")]
+            {
+                let meta = crate::ntfs::NtfsMeta::new(8 * 1024 * 1024, Some("NF")).unwrap();
+                let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+                crate::ntfs::NtfsFormatter::new(&mut MemRimIO::new(&mut buf), &meta)
+                    .format(false)
+                    .unwrap();
+                let mut vfs = crate::ntfs::NtfsVfs::open_mut(WriteFaultIO::new(
+                    MemRimIO::new(&mut buf),
+                    fail_on_write,
+                ))
+                .unwrap();
+                assert_rw_poisoned("NTFS", &mut vfs);
+            }
+
+            #[cfg(feature = "tar")]
+            {
+                let meta = crate::tar::TarMeta::new(1024 * 1024, None).unwrap();
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut vfs = crate::tar::TarVfs::new_mut(
+                    WriteFaultIO::new(MemRimIO::new(&mut buf), fail_on_write),
+                    meta,
+                );
+                assert_archive_poisoned("TAR", &mut vfs);
+            }
+
+            #[cfg(feature = "zip")]
+            {
+                let meta = crate::zip::ZipMeta::new(1024 * 1024, None).unwrap();
+                let mut buf = vec![0u8; 1024 * 1024];
+                let mut vfs = crate::zip::ZipVfs::new_mut(
+                    WriteFaultIO::new(MemRimIO::new(&mut buf), fail_on_write),
+                    meta,
+                );
+                assert_archive_poisoned("ZIP", &mut vfs);
+            }
+
+            #[cfg(feature = "iso")]
+            {
+                let meta = crate::iso::IsoMeta::new(2 * 1024 * 1024, Some("IF")).unwrap();
+                let mut buf = vec![0u8; 2 * 1024 * 1024];
+                let mut vfs = crate::iso::IsoVfs::new_mut(
+                    WriteFaultIO::new(MemRimIO::new(&mut buf), fail_on_write),
+                    meta,
+                );
+                assert_archive_poisoned("ISO", &mut vfs);
+            }
+        }
+    }
 }
