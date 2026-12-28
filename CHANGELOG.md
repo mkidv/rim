@@ -4,6 +4,43 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+*   **Unified VFS & Modular Driver Registry (`rimfs-core`, `rimfs`)**:
+    *   Introduce object-safe, `no_std + alloc` `FsVfs` and `FsVfsMut` traits, `VfsCapabilities`, `VfsStat`, `VfsDirEntry`, `FsDriver`, `FsRegistry`, `VfsMutationGuard`, `MutationState`, and `ProbeMatch`, eliminating any global filesystem enum.
+    *   Add `rimfs::default_registry()` registering all 7 filesystem drivers (`FAT`, `exFAT`, `EXT2/3/4`, `NTFS`, `ISO 9660`, `ZIP`, `TAR`) with strict read-only signature probing and read-only integrity checking via `RimRead`.
+    *   Add `StdVfs` host filesystem backend (`feature = "std"`) with strict root confinement (rejecting `..`, NUL, ADS/drive prefixes, intermediate symlink escapes, and canonical root escapes) and full metadata/symlink support.
+    *   Add `FsTreeInjector::inject_tree_from_vfs` (and 2-pass `IsoInjector::inject_tree_from_vfs`) for direct streaming VFS tree injection without intermediate resolver adapters.
+*   **Interactive CRUD & Batch Mode Across All Engines**:
+    *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch transactions (`begin_batch` / `commit_batch` / `abort_batch`), block/cluster/inode/MFT record deallocation, and poison-state safety.
+    *   **TAR / ZIP / ISO 9660**: Streaming create-only `FsVfsMut` batch authoring (`new_mut`).
+*   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
+    *   Add `DiskSession` supporting read-only (`RO`), read-write (`--rw`), and persistent in-memory sandbox (`--sandbox`) modes with `Poisoned` state propagation.
+    *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands.
+    *   Add interactive `rim shell` REPL (`parts`, `use`, `info`, `pwd`, `cd`, `ls`, `tree`, `stat`, `cat`, `hexdump`, `get`, `put`, `mkdir`, `rm`, `mv`, `check`) and optional `ratatui` TUI explorer (`rim shell --ui` behind `--features ui`).
+*   **Benchmarks**: Add multi-engine VFS vs Resolver Criterion benchmark suite (`rimfs/benches/vfs_bench.rs`).
+
+### Changed
+
+*   **Performance (`rimfs-fat`, `rimfs-exfat`, `rimfs-ext`, `rimfs-ntfs`, `rimfs-core`)**:
+    *   Eliminate N+1 path walks in `read_dir_entries` across FAT, exFAT, EXT, and NTFS; serve NTFS directory listings directly from `$FILE_NAME` in the directory B-tree index without child MFT reads (7×–18× speedup on 100-entry directory listings).
+    *   Borrow static upcase tables via `UpcaseHandle::Static` in `rimfs-core`, `rimfs-ntfs`, and `rimfs-exfat` to avoid redundant heap allocations.
+*   **Streaming `open_file()` (`rimfs-ext`, `rimfs-ntfs`, `rimfs-tar`, `rimfs-iso`, `rimfs-zip`)**: Return zero-copy bounded-memory `RimRead` streams (`ExtentRimRead` with sparse hole support, `Crc32StoredReader` for ZIP Store) instead of buffering whole file payloads in RAM.
+*   **CLI & Builder Migration (`rimcli`, `rimgen`)**:
+    *   Migrate `rim inspect`, `rim check`, `rim copy` (`copy_vfs` + `DryRunVfs`), and `rimgen` injection onto `FsVfs`, `FsVfsMut`, `FsRegistry`, and `DiskSession`, unlocking `--overwrite replace` on RW disk images and symlink preservation across symlink-capable filesystems.
+
+### Fixed
+
+*   **exFAT (`rimfs-exfat`)**: Flush pending valid directory entries preceding deleted (`0x05`) entries during directory scanning in `ExFatResolver` and `ExFatWalker`; flush FAT entries when freeing cluster chains.
+*   **FAT (`rimfs-fat`)**: Disallow unsafe in-place `overwrite: true` during FAT batch mode to prevent freeing old cluster chains before directory publication.
+*   **CLI (`rimcli`)**: Persist `DiskSession` sandbox overlay pages across interactive shell and TUI commands and propagate VFS `Poisoned` state to the session.
+
+### Removed
+
+*   Remove legacy `StdResolver`, `StdInjector`, `SubpathInjector`, `DryRunStdInjector`, and `copy_tree` in favor of `StdVfs`, `DryRunVfs`, `copy_vfs`, and `FsTreeInjector::inject_tree_from_vfs`.
+
 ## [0.11.0] - 2026-12-28
 
 ### Added
