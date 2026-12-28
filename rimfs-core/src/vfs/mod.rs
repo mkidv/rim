@@ -551,4 +551,77 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn std_vfs_mut_crud_and_readonly_guard() {
+        let root =
+            std::env::temp_dir().join(format!("rim_std_vfs_mut_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Read-only instance rejects mutations
+        let mut ro = StdVfs::rooted(&root);
+        assert_eq!(
+            ro.create_dir("/dir", &FileAttributes::new_dir()),
+            Err(FsVfsError::ReadOnly)
+        );
+
+        let mut rw = StdVfs::rooted_mut(&root);
+        assert!(rw.capabilities().can_write);
+        assert!(rw.capabilities().can_delete);
+        assert!(rw.capabilities().can_rename);
+        assert!(rw.capabilities().can_replace);
+
+        rw.create_dir("/sub", &FileAttributes::new_dir()).unwrap();
+        let mut payload = SliceRimIO::new(b"v1");
+        rw.write_file(
+            "/sub/a.txt",
+            &mut payload,
+            2,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+
+        // No overwrite -> AlreadyExists
+        let mut payload2 = SliceRimIO::new(b"v2-longer");
+        assert_eq!(
+            rw.write_file(
+                "/sub/a.txt",
+                &mut payload2,
+                9,
+                &FileAttributes::new_file(),
+                false
+            ),
+            Err(FsVfsError::AlreadyExists)
+        );
+        // Overwrite -> replaces cleanly
+        rw.write_file(
+            "/sub/a.txt",
+            &mut payload2,
+            9,
+            &FileAttributes::new_file(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rw.read_file("/sub/a.txt").unwrap(), b"v2-longer");
+
+        // Rename & descendant protection
+        rw.rename("/sub/a.txt", "/sub/b.txt").unwrap();
+        assert!(!rw.try_exists("/sub/a.txt").unwrap());
+        assert_eq!(rw.read_file("/sub/b.txt").unwrap(), b"v2-longer");
+        assert!(matches!(
+            rw.rename("/sub", "/sub/inside"),
+            Err(FsVfsError::InvalidPath(_))
+        ));
+
+        // Remove non-empty dir fails, then remove file & empty dir succeeds
+        assert!(rw.remove("/sub").is_err());
+        rw.remove("/sub/b.txt").unwrap();
+        rw.remove("/sub").unwrap();
+        assert!(!rw.try_exists("/sub").unwrap());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -38,6 +38,10 @@ harness = false
 name = "rimfat_bench"
 harness = false
 
+[[bench]]
+name = "vfs_compare_bench"
+harness = false
+
 [package.metadata.docs.rs]
 features = ["std"]
 
