@@ -10,20 +10,18 @@ use anyhow::Context;
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
 
-use rimfs::core::StdOverwritePolicy;
-use rimfs::core::vfs::{FsVfs, StdVfs, VfsAsResolver};
+use rimfs::core::vfs::{FsVfs, StdVfs};
 use rimio::RimIO;
 use rimio::prelude::{BoundedRimIO, OverlayRimIO, StdRimIO};
 
-use crate::copy::dry_run::DryRunStdInjector;
+use crate::copy::dry_run::DryRunVfs;
 use crate::copy::endpoint::CopyEndpoint;
-use crate::copy::engine::copy_tree;
+use crate::copy::engine::copy_vfs;
 use crate::copy::options::{
     CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy,
 };
 use crate::copy::progress::CopyEvent;
 use crate::copy::report::CopyReport;
-use crate::copy::vfs_engine::copy_vfs;
 use crate::ui::format::pretty_bytes;
 
 #[derive(Debug, Clone, Copy)]
@@ -338,23 +336,9 @@ fn dispatch_destination(
         };
 
         if is_dry_run {
-            let std_policy = match options.overwrite_policy {
-                OverwritePolicy::Replace => StdOverwritePolicy::Replace,
-                OverwritePolicy::Error => StdOverwritePolicy::Error,
-                OverwritePolicy::Skip => StdOverwritePolicy::Skip,
-            };
-            let mut opts = options.clone();
-            opts.destination_case_sensitive = cfg!(unix) && !cfg!(target_os = "macos");
-            opts.destination_supports_replace = true;
-
-            let mut bridge = VfsAsResolver(src_vfs);
-            let mut injector =
-                DryRunStdInjector::new(&target_dir).with_overwrite_policy(std_policy);
-            let mut report = copy_tree(&mut bridge, &mut injector, src_path, &opts, progress)
+            let mut dst_vfs = DryRunVfs::new(&target_dir);
+            let report = copy_vfs(src_vfs, &mut dst_vfs, src_path, "/", options, progress)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let skipped = injector.skipped_count();
-            report.files_copied = report.files_copied.saturating_sub(skipped);
-            report.files_skipped += skipped;
             return Ok((report, None));
         }
 

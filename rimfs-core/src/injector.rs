@@ -8,11 +8,6 @@ use ::alloc::vec::Vec;
 pub use crate::errors::{FsInjectorError, FsInjectorResult};
 pub use crate::resolver::{FsNode, FsTreeResolver};
 
-#[cfg(feature = "std")]
-pub mod std_injector;
-#[cfg(feature = "std")]
-pub use std_injector::{StdInjector, StdOverwritePolicy};
-
 use crate::{
     allocator::FsHandle,
     resolver::attr::{FileAttributes, NodeKind},

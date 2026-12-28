@@ -44,7 +44,7 @@ pub mod prelude {
     pub use super::filesystem::Iso;
     pub use super::traits::*;
     #[cfg(feature = "std")]
-    pub use rimfs_core::StdResolver;
+    pub use rimfs_core::StdVfs;
     pub use rimfs_core::errors::*;
     pub use rimfs_core::traits::*;
     pub use rimio::prelude::*;

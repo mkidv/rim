@@ -50,11 +50,12 @@ pub fn check_file_content<P: FsTreeResolver>(
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use crate::StdResolver;
+    use crate::vfs::{StdVfs, VfsAsResolver};
 
     #[test]
     fn test_check_file_and_dir_exists() {
-        let mut parser = StdResolver::new();
+        let mut std_vfs = StdVfs::new();
+        let mut parser = VfsAsResolver(&mut std_vfs);
 
         // Should succeed if run in a normal project root.
         check_dir_exists(&mut parser, "src").expect("Expected 'src' to be a directory");

@@ -551,8 +551,6 @@ mod tests {
     #[cfg(feature = "std")]
     #[test]
     fn std_vfs_rooted_read_parity_and_safety() {
-        use crate::{StdResolver, resolver::FsTreeResolver};
-
         let root = std::env::temp_dir().join(format!("rim_std_vfs_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("sub")).unwrap();
@@ -561,7 +559,6 @@ mod tests {
         std::fs::write(root.join("sub").join("nested.bin"), [1u8, 2, 3, 4]).unwrap();
 
         let mut vfs = StdVfs::rooted(&root);
-        let mut resolver = StdResolver::new();
 
         assert_eq!(vfs.identifier(), "HOST");
         assert!(vfs.capabilities().can_read);
@@ -576,10 +573,10 @@ mod tests {
         assert_eq!(dir_stat.size, None);
         assert!(dir_stat.is_dir());
 
-        // Single-pass read_dir_entries parity with StdResolver
+        // Single-pass read_dir_entries parity with read_dir
         let entries = vfs.read_dir_entries("/").unwrap();
         let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        let expected = resolver.read_dir(root.to_str().unwrap()).unwrap();
+        let expected = vfs.read_dir("/").unwrap();
         assert_eq!(names, expected);
 
         let hello_entry = entries.iter().find(|e| e.name == "hello.txt").unwrap();

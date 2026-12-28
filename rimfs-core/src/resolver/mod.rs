@@ -14,9 +14,6 @@ use alloc::{
 #[cfg(feature = "std")]
 use std::boxed::Box;
 
-#[cfg(feature = "std")]
-pub mod std_resolver;
-
 pub mod attr;
 pub mod node;
 pub mod walker;

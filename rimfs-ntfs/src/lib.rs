@@ -54,7 +54,7 @@ pub mod prelude {
     pub use super::view::mft_view::*;
     pub use super::view::runlist::*;
     #[cfg(feature = "std")]
-    pub use rimfs_core::StdResolver;
+    pub use rimfs_core::StdVfs;
     pub use rimfs_core::errors::*;
     pub use rimfs_core::traits::*;
     pub use rimio::prelude::*;
@@ -62,5 +62,5 @@ pub mod prelude {
 
 pub use prelude::*;
 #[cfg(feature = "std")]
-pub use rimfs_core::StdResolver;
+pub use rimfs_core::StdVfs;
 pub use rimfs_core::utils::{path_utils::*, volume::*};

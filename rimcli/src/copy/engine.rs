@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-//! High-level directory tree copying engine between arbitrary endpoints.
+//! VFS-native directory tree copying engine (`FsVfs` -> `FsVfsMut`).
+//!
+//! Uses single-pass `FsVfs::read_dir_entries` and path-native `FsVfsMut` mutations
+//! with dynamic capability checks (`can_replace`, `case_sensitive`, `can_batch`, `can_read`).
 
 use std::collections::HashMap;
 use std::time::Instant;
 
-use rimfs_core::allocator::FsHandle;
-use rimfs_core::errors::{FsInjectorError, FsResolverError};
-use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::FsTreeResolver;
 use rimfs_core::resolver::attr::{FileAttributes, NodeKind};
 use rimfs_core::utils::path_utils::{
     extract_name_from_path, is_wildcard, join_paths, strip_wildcard,
 };
+use rimfs_core::vfs::{FsVfs, FsVfsError, FsVfsMut, normalize_vfs_path};
 use rimio::prelude::{RimIOResult, RimRead};
 
 use super::error::{CopyError, CopyResult};
@@ -20,7 +20,6 @@ use super::options::{CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMe
 use super::progress::CopyEvent;
 use super::report::{CopyReport, CopyWarning, CopyWarningKind};
 
-/// Streaming adapter that intercepts `read_at` calls to trigger progress updates and track bytes read.
 struct ProgressReader<'a, R: RimRead + ?Sized, F: FnMut(u64, u64)> {
     inner: &'a mut R,
     total_size: u64,
@@ -42,7 +41,6 @@ impl<'a, R: RimRead + ?Sized, F: FnMut(u64, u64)> RimRead for ProgressReader<'a,
     }
 }
 
-/// Simple reader that tracks total bytes read without progress events.
 struct CountingReader<'a, R: RimRead + ?Sized> {
     inner: &'a mut R,
     bytes_read: u64,
@@ -60,7 +58,6 @@ impl<'a, R: RimRead + ?Sized> RimRead for CountingReader<'a, R> {
     }
 }
 
-/// Applies the metadata preservation policy to file attributes.
 fn apply_metadata_policy(attr: &FileAttributes, policy: MetadataPolicy) -> FileAttributes {
     match policy {
         MetadataPolicy::PreserveAll => attr.clone(),
@@ -79,27 +76,81 @@ fn apply_metadata_policy(attr: &FileAttributes, policy: MetadataPolicy) -> FileA
     }
 }
 
-/// Transfers a logical filesystem tree or entry from any [FsTreeResolver] to any compatible [FsTreeInjector].
-///
-/// Streaming data transfers happen directly between the resolver file reader and the injector file writer,
-/// with no intermediate file buffering.
-pub fn copy_tree<H: FsHandle, R: FsTreeResolver + ?Sized, I: FsTreeInjector<H> + ?Sized>(
-    resolver: &mut R,
-    injector: &mut I,
+fn ensure_dst_dir_hierarchy(dst: &mut dyn FsVfsMut, dst_dir: &str) -> CopyResult<()> {
+    let norm = normalize_vfs_path(dst_dir).map_err(|e| CopyError::Vfs {
+        path: dst_dir.to_string(),
+        source: e,
+    })?;
+    if norm == "/" {
+        return Ok(());
+    }
+    let mut cur = String::new();
+    for seg in norm.trim_start_matches('/').split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        cur.push('/');
+        cur.push_str(seg);
+        match dst.create_dir(&cur, &FileAttributes::new_dir()) {
+            Ok(()) | Err(FsVfsError::AlreadyExists) => {}
+            Err(e) => {
+                return Err(CopyError::Vfs {
+                    path: cur,
+                    source: e,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Transfers a logical filesystem tree or entry from any [`FsVfs`] to any [`FsVfsMut`].
+pub fn copy_vfs(
+    src: &mut dyn FsVfs,
+    dst: &mut dyn FsVfsMut,
     source_path: &str,
+    dst_root: &str,
     options: &CopyOptions,
     mut progress: Option<&mut dyn FnMut(CopyEvent<'_>)>,
 ) -> CopyResult<CopyReport> {
     let start_time = Instant::now();
     let mut report = CopyReport::default();
 
-    if options.overwrite_policy == OverwritePolicy::Replace && !options.destination_supports_replace
-    {
+    let caps = dst.capabilities();
+    if options.overwrite_policy == OverwritePolicy::Replace && !caps.can_replace {
         return Err(CopyError::UnsupportedFeature {
             path: source_path.to_string(),
-            details: "In-place entry replacement ('--overwrite replace') is unsupported on filesystem images; supported only on Host destinations".to_string(),
+            details: format!(
+                "In-place entry replacement ('--overwrite replace') is unsupported on {}",
+                dst.identifier()
+            ),
         });
     }
+
+    // Create-only sequential engines (TAR / ZIP / ISO9660): delegate directly to import_tree.
+    if !caps.can_read {
+        let counts = dst
+            .import_tree(src, source_path, dst_root)
+            .map_err(|e| CopyError::Vfs {
+                path: dst_root.to_string(),
+                source: e,
+            })?;
+        report.directories_created = counts.dirs as u64;
+        report.files_copied = counts.files as u64;
+        report.symlinks_created = counts.symlinks as u64;
+        report.bytes_transferred = counts.bytes;
+        report.duration = start_time.elapsed();
+        return Ok(report);
+    }
+
+    let mut effective_opts = options.clone();
+    effective_opts.destination_case_sensitive = caps.case_sensitive;
+    effective_opts.destination_supports_replace = caps.can_replace;
+
+    let norm_dst = normalize_vfs_path(dst_root).map_err(|e| CopyError::Vfs {
+        path: dst_root.to_string(),
+        source: e,
+    })?;
 
     let is_wild = is_wildcard(source_path);
     let base_path = if is_wild {
@@ -108,391 +159,309 @@ pub fn copy_tree<H: FsHandle, R: FsTreeResolver + ?Sized, I: FsTreeInjector<H> +
         source_path
     };
 
-    let root_attr = if is_wild || base_path.is_empty() || base_path == "/" {
-        FileAttributes::new_dir()
+    let root_stat = if is_wild || base_path.is_empty() || base_path == "/" {
+        None
     } else {
-        resolver
-            .read_attributes(base_path)
-            .map_err(|e| CopyError::Resolver {
-                path: base_path.to_string(),
-                source: e,
-            })?
-    };
-
-    let root_dir_attr =
-        if is_wild || base_path.is_empty() || base_path == "/" || !root_attr.is_dir() {
-            FileAttributes::new_dir()
-        } else {
-            apply_metadata_policy(&root_attr, options.metadata_policy)
-        };
-    injector
-        .set_root_context(&root_dir_attr)
-        .map_err(|e| CopyError::Injector {
+        Some(src.stat(base_path).map_err(|e| CopyError::Vfs {
             path: base_path.to_string(),
             source: e,
+        })?)
+    };
+
+    // Use batch mode when supported and not doing in-place replacement (ExFAT batch disallows overwrite=true)
+    let use_batch = caps.can_batch && effective_opts.overwrite_policy != OverwritePolicy::Replace;
+    if use_batch {
+        dst.begin_batch().map_err(|e| CopyError::Vfs {
+            path: norm_dst.clone(),
+            source: e,
         })?;
+    }
 
-    if is_wild || base_path.is_empty() || base_path == "/" {
-        let lookup_path = if base_path.is_empty() { "/" } else { base_path };
-        let entries = resolver
-            .read_dir(lookup_path)
-            .map_err(|e| CopyError::Resolver {
-                path: lookup_path.to_string(),
-                source: e,
-            })?;
+    let copy_res = (|| -> CopyResult<()> {
+        ensure_dst_dir_hierarchy(dst, &norm_dst)?;
 
-        let mut seen_entries: HashMap<String, String> = HashMap::new();
-
-        for entry_name in entries {
-            if !options.destination_case_sensitive && options.detect_case_collisions {
-                let lower = entry_name.to_lowercase();
-                if let Some(existing) = seen_entries.get(&lower) {
-                    match options.overwrite_policy {
-                        OverwritePolicy::Error => {
-                            return Err(CopyError::CaseCollision {
-                                directory: lookup_path.to_string(),
-                                entry: entry_name.clone(),
-                                existing: existing.clone(),
-                            });
-                        }
-                        OverwritePolicy::Skip => {
-                            let warning = CopyWarning::new(
-                                CopyWarningKind::CaseCollision {
-                                    directory: lookup_path.to_string(),
-                                    entry: entry_name.clone(),
-                                    existing: existing.clone(),
-                                },
-                                format!(
-                                    "Case collision in '{lookup_path}': '{entry_name}' conflicts with '{existing}'; skipping to prevent data loss"
-                                ),
-                            );
-                            if let Some(p) = progress.as_deref_mut() {
-                                p(CopyEvent::Warning { warning: &warning });
-                            }
-                            report.warnings.push(warning);
-                            report.files_skipped += 1;
-                            continue;
-                        }
-                        OverwritePolicy::Replace => {
-                            let warning = CopyWarning::new(
-                                CopyWarningKind::CaseCollision {
-                                    directory: lookup_path.to_string(),
-                                    entry: entry_name.clone(),
-                                    existing: existing.clone(),
-                                },
-                                format!(
-                                    "Case collision in '{lookup_path}': '{entry_name}' conflicts with '{existing}'; replacing"
-                                ),
-                            );
-                            if let Some(p) = progress.as_deref_mut() {
-                                p(CopyEvent::Warning { warning: &warning });
-                            }
-                            report.warnings.push(warning);
-                        }
-                    }
-                } else {
-                    seen_entries.insert(lower, entry_name.clone());
-                }
-            }
-
-            let child_path = join_paths(lookup_path, &entry_name);
-            copy_entry_recursive(
-                resolver,
-                injector,
-                &child_path,
-                &entry_name,
-                options,
+        if is_wild || base_path.is_empty() || base_path == "/" {
+            let lookup_path = if base_path.is_empty() { "/" } else { base_path };
+            copy_dir_children(
+                src,
+                dst,
+                lookup_path,
+                &norm_dst,
+                &effective_opts,
+                &mut report,
+                &mut progress,
+            )?;
+        } else if let Some(stat) = root_stat {
+            let entry_name = extract_name_from_path(base_path);
+            let child_dst = join_paths(&norm_dst, entry_name);
+            copy_single_entry(
+                src,
+                dst,
+                base_path,
+                &child_dst,
+                &stat.attr,
+                stat.size,
+                &effective_opts,
                 &mut report,
                 &mut progress,
             )?;
         }
-    } else if root_attr.is_dir() {
-        let entry_name = extract_name_from_path(base_path);
-        copy_entry_recursive(
-            resolver,
-            injector,
-            base_path,
-            entry_name,
-            options,
-            &mut report,
-            &mut progress,
-        )?;
-    } else {
-        let entry_name = extract_name_from_path(base_path);
-        copy_file_entry(
-            resolver,
-            injector,
-            base_path,
-            entry_name,
-            &root_attr,
-            options,
-            &mut report,
-            &mut progress,
-        )?;
+        Ok(())
+    })();
+
+    if let Err(err) = copy_res {
+        if use_batch {
+            let _ = dst.abort_batch();
+        }
+        return Err(err);
     }
 
-    injector.flush().map_err(|e| CopyError::Injector {
-        path: "<root>".to_string(),
-        source: e,
-    })?;
+    if use_batch {
+        dst.commit_batch().map_err(|e| CopyError::Vfs {
+            path: norm_dst,
+            source: e,
+        })?;
+    } else {
+        dst.sync().map_err(|e| CopyError::Vfs {
+            path: norm_dst,
+            source: e,
+        })?;
+    }
 
     report.duration = start_time.elapsed();
     Ok(report)
 }
 
-fn copy_entry_recursive<H: FsHandle, R: FsTreeResolver + ?Sized, I: FsTreeInjector<H> + ?Sized>(
-    resolver: &mut R,
-    injector: &mut I,
-    path: &str,
-    name: &str,
+fn copy_dir_children(
+    src: &mut dyn FsVfs,
+    dst: &mut dyn FsVfsMut,
+    src_dir: &str,
+    dst_dir: &str,
     options: &CopyOptions,
     report: &mut CopyReport,
     progress: &mut Option<&mut dyn FnMut(CopyEvent<'_>)>,
 ) -> CopyResult<()> {
-    let attr = resolver
-        .read_attributes(path)
-        .map_err(|e| CopyError::Resolver {
-            path: path.to_string(),
-            source: e,
-        })?;
+    let entries = src.read_dir_entries(src_dir).map_err(|e| CopyError::Vfs {
+        path: src_dir.to_string(),
+        source: e,
+    })?;
 
-    match attr.kind {
-        NodeKind::Directory => {
-            if let Some(p) = progress {
-                p(CopyEvent::StartingDirectory { path });
-            }
+    let mut seen: HashMap<String, String> = HashMap::new();
 
-            let dir_attr = apply_metadata_policy(&attr, options.metadata_policy);
-            injector
-                .write_dir(name, &dir_attr)
-                .map_err(|e| CopyError::Injector {
-                    path: path.to_string(),
-                    source: e,
-                })?;
-            report.directories_created += 1;
-
-            let entries = resolver.read_dir(path).map_err(|e| CopyError::Resolver {
-                path: path.to_string(),
-                source: e,
-            })?;
-
-            let mut seen_entries: HashMap<String, String> = HashMap::new();
-
-            for child_name in entries {
-                if !options.destination_case_sensitive && options.detect_case_collisions {
-                    let lower = child_name.to_lowercase();
-                    if let Some(existing) = seen_entries.get(&lower) {
-                        match options.overwrite_policy {
-                            OverwritePolicy::Error => {
-                                return Err(CopyError::CaseCollision {
-                                    directory: path.to_string(),
-                                    entry: child_name.clone(),
-                                    existing: existing.clone(),
-                                });
-                            }
-                            OverwritePolicy::Skip => {
-                                let warning = CopyWarning::new(
-                                    CopyWarningKind::CaseCollision {
-                                        directory: path.to_string(),
-                                        entry: child_name.clone(),
-                                        existing: existing.clone(),
-                                    },
-                                    format!(
-                                        "Case collision in '{path}': '{child_name}' conflicts with '{existing}'; skipping to prevent data loss"
-                                    ),
-                                );
-                                if let Some(p) = progress {
-                                    p(CopyEvent::Warning { warning: &warning });
-                                }
-                                report.warnings.push(warning);
-                                report.files_skipped += 1;
-                                continue;
-                            }
-                            OverwritePolicy::Replace => {
-                                let warning = CopyWarning::new(
-                                    CopyWarningKind::CaseCollision {
-                                        directory: path.to_string(),
-                                        entry: child_name.clone(),
-                                        existing: existing.clone(),
-                                    },
-                                    format!(
-                                        "Case collision in '{path}': '{child_name}' conflicts with '{existing}'; replacing"
-                                    ),
-                                );
-                                if let Some(p) = progress {
-                                    p(CopyEvent::Warning { warning: &warning });
-                                }
-                                report.warnings.push(warning);
-                            }
-                        }
-                    } else {
-                        seen_entries.insert(lower, child_name.clone());
-                    }
-                }
-
-                let child_path = join_paths(path, &child_name);
-                copy_entry_recursive(
-                    resolver,
-                    injector,
-                    &child_path,
-                    &child_name,
-                    options,
-                    report,
-                    progress,
-                )?;
-            }
-
-            injector.flush_current().map_err(|e| CopyError::Injector {
-                path: path.to_string(),
-                source: e,
-            })?;
-        }
-        NodeKind::Regular => {
-            copy_file_entry(
-                resolver, injector, path, name, &attr, options, report, progress,
-            )?;
-        }
-        NodeKind::Symlink => {
-            let target = resolver.read_link(path).map_err(|e| CopyError::Resolver {
-                path: path.to_string(),
-                source: e,
-            })?;
-
-            let link_attr = apply_metadata_policy(&attr, options.metadata_policy);
-            match injector.write_symlink(name, &target, &link_attr) {
-                Ok(()) => {
-                    report.symlinks_created += 1;
-                    if let Some(p) = progress {
-                        p(CopyEvent::CreatedSymlink {
-                            path,
-                            target: &target,
+    for entry in entries {
+        if !options.destination_case_sensitive && options.detect_case_collisions {
+            let lower = entry.name.to_lowercase();
+            if let Some(existing) = seen.get(&lower) {
+                match options.overwrite_policy {
+                    OverwritePolicy::Error => {
+                        return Err(CopyError::CaseCollision {
+                            directory: src_dir.to_string(),
+                            entry: entry.name.clone(),
+                            existing: existing.clone(),
                         });
                     }
-                }
-                Err(FsInjectorError::Unsupported(reason)) => match options.unsupported_policy {
-                    UnsupportedMetadataPolicy::Error => {
-                        return Err(CopyError::UnsupportedFeature {
-                            path: path.to_string(),
-                            details: format!("Symlink creation unsupported: {reason}"),
-                        });
-                    }
-                    UnsupportedMetadataPolicy::Warn => {
+                    OverwritePolicy::Skip => {
                         let warning = CopyWarning::new(
-                            CopyWarningKind::UnsupportedSymlink {
-                                path: path.to_string(),
-                                target: target.clone(),
-                                reason: reason.to_string(),
+                            CopyWarningKind::CaseCollision {
+                                directory: src_dir.to_string(),
+                                entry: entry.name.clone(),
+                                existing: existing.clone(),
                             },
-                            format!("Skipped symlink '{path}' -> '{target}': {reason}"),
+                            format!(
+                                "Case collision in '{src_dir}': '{}' conflicts with '{existing}'; skipping to prevent data loss",
+                                entry.name
+                            ),
                         );
-                        if let Some(p) = progress {
+                        if let Some(p) = progress.as_deref_mut() {
+                            p(CopyEvent::Warning { warning: &warning });
+                        }
+                        report.warnings.push(warning);
+                        report.files_skipped += 1;
+                        continue;
+                    }
+                    OverwritePolicy::Replace => {
+                        let warning = CopyWarning::new(
+                            CopyWarningKind::CaseCollision {
+                                directory: src_dir.to_string(),
+                                entry: entry.name.clone(),
+                                existing: existing.clone(),
+                            },
+                            format!(
+                                "Case collision in '{src_dir}': '{}' conflicts with '{existing}'; replacing",
+                                entry.name
+                            ),
+                        );
+                        if let Some(p) = progress.as_deref_mut() {
                             p(CopyEvent::Warning { warning: &warning });
                         }
                         report.warnings.push(warning);
                     }
-                    UnsupportedMetadataPolicy::Ignore => {}
-                },
-                Err(e) => {
-                    return Err(CopyError::Injector {
-                        path: path.to_string(),
-                        source: e,
-                    });
                 }
+            } else {
+                seen.insert(lower, entry.name.clone());
             }
         }
-        _ => {
-            return Err(CopyError::UnsupportedFeature {
-                path: path.to_string(),
-                details: "Unknown or unsupported entry kind".to_string(),
-            });
-        }
-    }
 
+        let child_src = join_paths(src_dir, &entry.name);
+        let child_dst = join_paths(dst_dir, &entry.name);
+        copy_single_entry(
+            src,
+            dst,
+            &child_src,
+            &child_dst,
+            &entry.stat.attr,
+            entry.stat.size,
+            options,
+            report,
+            progress,
+        )?;
+    }
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn copy_file_entry<H: FsHandle, R: FsTreeResolver + ?Sized, I: FsTreeInjector<H> + ?Sized>(
-    resolver: &mut R,
-    injector: &mut I,
-    path: &str,
-    name: &str,
+fn copy_single_entry(
+    src: &mut dyn FsVfs,
+    dst: &mut dyn FsVfsMut,
+    src_path: &str,
+    dst_path: &str,
     attr: &FileAttributes,
+    size_hint: Option<u64>,
     options: &CopyOptions,
     report: &mut CopyReport,
     progress: &mut Option<&mut dyn FnMut(CopyEvent<'_>)>,
 ) -> CopyResult<()> {
-    let mut reader = resolver.open_file(path).map_err(|e| CopyError::Resolver {
-        path: path.to_string(),
-        source: e,
-    })?;
+    let eff_attr = apply_metadata_policy(attr, options.metadata_policy);
 
-    let size = reader.total_size().map_err(|e| CopyError::Resolver {
-        path: path.to_string(),
-        source: FsResolverError::IO(e),
-    })?;
-
-    if let Some(p) = progress {
-        p(CopyEvent::StartingFile { path, size });
+    if attr.is_dir() {
+        if let Some(p) = progress.as_deref_mut() {
+            p(CopyEvent::StartingDirectory { path: src_path });
+        }
+        match dst.create_dir(dst_path, &eff_attr) {
+            Ok(()) => {
+                report.directories_created += 1;
+            }
+            Err(FsVfsError::AlreadyExists) => {}
+            Err(e) => {
+                return Err(CopyError::Vfs {
+                    path: dst_path.to_string(),
+                    source: e,
+                });
+            }
+        }
+        copy_dir_children(src, dst, src_path, dst_path, options, report, progress)?;
+        return Ok(());
     }
 
-    let file_attr = apply_metadata_policy(attr, options.metadata_policy);
+    if attr.is_symlink() {
+        let target = src.read_link(src_path).unwrap_or_default();
+        let msg = format!(
+            "Symlink copy at '{src_path}' is not supported by destination VFS '{}'",
+            dst.identifier()
+        );
+        match options.unsupported_policy {
+            UnsupportedMetadataPolicy::Error => {
+                return Err(CopyError::UnsupportedFeature {
+                    path: src_path.to_string(),
+                    details: msg,
+                });
+            }
+            UnsupportedMetadataPolicy::Warn => {
+                let warning = CopyWarning::new(
+                    CopyWarningKind::UnsupportedSymlink {
+                        path: src_path.to_string(),
+                        target,
+                        reason: msg.clone(),
+                    },
+                    msg,
+                );
+                if let Some(p) = progress.as_deref_mut() {
+                    p(CopyEvent::Warning { warning: &warning });
+                }
+                report.warnings.push(warning);
+                report.files_skipped += 1;
+                return Ok(());
+            }
+            UnsupportedMetadataPolicy::Ignore => {
+                report.files_skipped += 1;
+                return Ok(());
+            }
+        }
+    }
 
-    let bytes_read = if let Some(p) = progress {
-        let mut progress_reader = ProgressReader {
+    // Regular file
+    let mut reader = src.open_file(src_path).map_err(|e| CopyError::Vfs {
+        path: src_path.to_string(),
+        source: e,
+    })?;
+    let size = match size_hint {
+        Some(s) => s,
+        None => reader.total_size().map_err(|e| CopyError::Vfs {
+            path: src_path.to_string(),
+            source: FsVfsError::IO(e),
+        })?,
+    };
+
+    if let Some(p) = progress.as_deref_mut() {
+        p(CopyEvent::StartingFile {
+            path: src_path,
+            size,
+        });
+    }
+
+    let overwrite = options.overwrite_policy == OverwritePolicy::Replace;
+    let write_res = if let Some(p) = progress.as_deref_mut() {
+        let mut pr = ProgressReader {
             inner: reader.as_mut(),
             total_size: size,
             bytes_read: 0,
-            on_chunk: |written, total| {
+            on_chunk: |bytes_written, total_bytes| {
                 p(CopyEvent::FileProgress {
-                    path,
-                    bytes_written: written,
-                    total_bytes: total,
+                    path: src_path,
+                    bytes_written,
+                    total_bytes,
                 });
             },
         };
-        injector
-            .write_file(name, &mut progress_reader, size, &file_attr)
-            .map_err(|e| CopyError::Injector {
-                path: path.to_string(),
-                source: e,
-            })?;
-        progress_reader.bytes_read
+        let res = dst.write_file(dst_path, &mut pr, size, &eff_attr, overwrite);
+        let bytes = pr.bytes_read;
+        res.map(|()| bytes)
     } else {
-        let mut counting_reader = CountingReader {
+        let mut cr = CountingReader {
             inner: reader.as_mut(),
             bytes_read: 0,
         };
-        injector
-            .write_file(name, &mut counting_reader, size, &file_attr)
-            .map_err(|e| CopyError::Injector {
-                path: path.to_string(),
-                source: e,
-            })?;
-        counting_reader.bytes_read
+        let res = dst.write_file(dst_path, &mut cr, size, &eff_attr, overwrite);
+        let bytes = cr.bytes_read;
+        res.map(|()| bytes)
     };
 
-    if size > 0 && bytes_read == 0 {
-        // The injector skipped writing this file without reading bytes
-        report.files_skipped += 1;
-        let warning = CopyWarning::new(
-            CopyWarningKind::SkippedFile {
-                path: path.to_string(),
-                reason: "Destination file already exists and overwrite policy is skip".to_string(),
-            },
-            format!("Skipped '{path}': already exists at destination"),
-        );
-        if let Some(p) = progress {
-            p(CopyEvent::Warning { warning: &warning });
+    match write_res {
+        Ok(bytes_written) => {
+            report.files_copied += 1;
+            report.bytes_transferred += bytes_written;
+            if let Some(p) = progress.as_deref_mut() {
+                p(CopyEvent::FinishedFile {
+                    path: src_path,
+                    size: bytes_written,
+                });
+            }
+            Ok(())
         }
-        report.warnings.push(warning);
-    } else {
-        if let Some(p) = progress {
-            p(CopyEvent::FinishedFile { path, size });
-        }
-        report.files_copied += 1;
-        report.bytes_transferred += size;
+        Err(FsVfsError::AlreadyExists) => match options.overwrite_policy {
+            OverwritePolicy::Skip => {
+                report.files_skipped += 1;
+                Ok(())
+            }
+            OverwritePolicy::Error | OverwritePolicy::Replace => {
+                Err(CopyError::DestinationExists {
+                    path: dst_path.to_string(),
+                })
+            }
+        },
+        Err(e) => Err(CopyError::Vfs {
+            path: dst_path.to_string(),
+            source: e,
+        }),
     }
-
-    Ok(())
 }

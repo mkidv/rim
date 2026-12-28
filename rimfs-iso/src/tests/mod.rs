@@ -2,8 +2,6 @@ pub mod conformance;
 pub mod spec_compliance;
 
 use super::*;
-#[cfg(feature = "std")]
-use rimfs_core::StdResolver;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::formatter::FsFormatter;
 use rimfs_core::injector::FsTreeInjector;
@@ -14,6 +12,8 @@ use rimfs_core::testing::{
     ExpectedFile, ExpectedLink, assert_exists, assert_files, assert_has_error, assert_no_findings,
     assert_symlinks, file, file_with_attr,
 };
+#[cfg(feature = "std")]
+use rimfs_core::vfs::{StdVfs, VfsAsResolver};
 use rimio::{MemRimIO, RimRead, RimWrite, SliceRimIO};
 
 #[test]
@@ -109,7 +109,8 @@ fn test_iso_streaming_inject_from_std_resolver() {
     let meta = IsoMeta::default();
     let mut disk_buf = alloc::vec![0u8; 200 * ISO_SECTOR_SIZE];
     let mut io = MemRimIO::new(&mut disk_buf);
-    let mut resolver = StdResolver::new();
+    let mut std_vfs = StdVfs::new();
+    let mut resolver = VfsAsResolver(&mut std_vfs);
     let source = format!("{}/*", root.display());
 
     let mut injector = IsoInjector::new(&mut io, &meta).unwrap();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! File copy subsystem module.
+//! File copy subsystem module (unified VFS engine).
 
 pub mod dry_run;
 pub mod endpoint;
@@ -9,15 +9,11 @@ pub mod error;
 pub mod options;
 pub mod progress;
 pub mod report;
-pub mod subpath;
-pub mod vfs_engine;
 
-pub use dry_run::DryRunStdInjector;
+pub use dry_run::DryRunVfs;
 pub use endpoint::CopyEndpoint;
-pub use engine::copy_tree;
+pub use engine::copy_vfs;
 pub use error::{CopyError, CopyResult};
 pub use options::{CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy};
 pub use progress::{CopyEvent, ProgressCallback};
 pub use report::{CopyReport, CopyWarning, CopyWarningKind};
-pub use subpath::SubpathInjector;
-pub use vfs_engine::copy_vfs;

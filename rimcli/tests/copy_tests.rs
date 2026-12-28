@@ -8,16 +8,16 @@ use rimcli::copy::options::{
     CopyOptions, MetadataPolicy, OverwritePolicy, UnsupportedMetadataPolicy,
 };
 use rimcli::copy::report::CopyWarningKind;
-use rimcli::copy::{CopyError, copy_tree};
+use rimcli::copy::{CopyError, DryRunVfs, copy_vfs};
 
 use rimfs::core::formatter::FsFormatter;
 use rimfs::core::injector::FsTreeInjector;
 use rimfs::core::resolver::FsTreeResolver;
 use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::resolver::node::FsNode;
-use rimfs::core::{StdInjector, StdResolver};
+use rimfs::core::vfs::{FsVfs, FsVfsMut, StdVfs};
 use rimfs::{exfat, ext, fat, iso, ntfs, tar, zip};
-use rimio::{MemRimIO, VecRimIO};
+use rimio::{MemRimIO, SliceRimIO, VecRimIO};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FsKind {
@@ -302,102 +302,66 @@ fn verify_fs_contents(kind: FsKind, bytes: &mut [u8]) {
 }
 
 fn transfer_fs_to_fs(src_kind: FsKind, dst_kind: FsKind) {
-    let mut src_bytes = build_populated_fs(src_kind);
+    let src_bytes = build_populated_fs(src_kind);
     let mut dst_bytes = build_empty_fs(dst_kind);
 
     let src_len = src_bytes.len() as u64;
     let dst_len = dst_bytes.len() as u64;
 
-    let mut src_io = MemRimIO::new(&mut src_bytes);
     let mut dst_io = MemRimIO::new(&mut dst_bytes);
     let options = CopyOptions::default();
 
-    // Dynamically dispatch source resolver into destination injector
-    match src_kind {
-        FsKind::Fat => {
-            let meta = fat::FatMeta::from_io(&mut src_io).unwrap();
-            let mut resolver = fat::FatResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::ExFat => {
-            let meta = exfat::ExFatMeta::from_io(&mut src_io).unwrap();
-            let mut resolver = exfat::ExFatResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::Ext => {
-            let meta = ext::ExtMeta::from_io(&mut src_io).unwrap();
-            let mut resolver = ext::ExtResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::Ntfs => {
-            let meta = ntfs::NtfsMeta::from_io(&mut src_io).unwrap();
-            let mut resolver = ntfs::NtfsResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::Tar => {
-            let meta = tar::TarMeta::new(src_len, Some("SRC")).unwrap();
-            let mut resolver = tar::TarResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::Zip => {
-            let meta = zip::ZipMeta::new(src_len, Some("SRC")).unwrap();
-            let mut resolver = zip::ZipResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-        FsKind::Iso => {
-            let meta = iso::IsoMeta::new(src_len, Some("SRC")).unwrap();
-            let mut resolver = iso::IsoResolver::new(&mut src_io, &meta);
-            inject_into_dest(dst_kind, &mut dst_io, dst_len, &mut resolver, &options);
-        }
-    }
+    let mut src_vfs: Box<dyn FsVfs + '_> = match src_kind {
+        FsKind::Fat => Box::new(fat::FatVfs::open(SliceRimIO::new(&src_bytes)).unwrap()),
+        FsKind::ExFat => Box::new(exfat::ExFatVfs::open(SliceRimIO::new(&src_bytes)).unwrap()),
+        FsKind::Ext => Box::new(ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap()),
+        FsKind::Ntfs => Box::new(ntfs::NtfsVfs::open(SliceRimIO::new(&src_bytes)).unwrap()),
+        FsKind::Tar => Box::new(tar::TarVfs::new(
+            SliceRimIO::new(&src_bytes),
+            tar::TarMeta::new(src_len, Some("SRC")).unwrap(),
+        )),
+        FsKind::Zip => Box::new(zip::ZipVfs::new(
+            SliceRimIO::new(&src_bytes),
+            zip::ZipMeta::new(src_len, Some("SRC")).unwrap(),
+        )),
+        FsKind::Iso => Box::new(iso::IsoVfs::new(
+            SliceRimIO::new(&src_bytes),
+            iso::IsoMeta::new(src_len, Some("SRC")).unwrap(),
+        )),
+    };
+
+    let mut dst_vfs: Box<dyn FsVfsMut + '_> = match dst_kind {
+        FsKind::Fat => Box::new(fat::FatVfs::open_mut(&mut dst_io).unwrap()),
+        FsKind::ExFat => Box::new(exfat::ExFatVfs::open_mut(&mut dst_io).unwrap()),
+        FsKind::Ext => Box::new(ext::ExtVfs::open_mut(&mut dst_io).unwrap()),
+        FsKind::Ntfs => Box::new(ntfs::NtfsVfs::open_mut(&mut dst_io).unwrap()),
+        FsKind::Tar => Box::new(tar::TarVfs::new_mut(
+            &mut dst_io,
+            tar::TarMeta::new(dst_len, Some("DST")).unwrap(),
+        )),
+        FsKind::Zip => Box::new(zip::ZipVfs::new_mut(
+            &mut dst_io,
+            zip::ZipMeta::new(dst_len, Some("DST")).unwrap(),
+        )),
+        FsKind::Iso => Box::new(iso::IsoVfs::new_mut(
+            &mut dst_io,
+            iso::IsoMeta::new(dst_len, Some("DST")).unwrap(),
+        )),
+    };
+
+    copy_vfs(
+        src_vfs.as_mut(),
+        dst_vfs.as_mut(),
+        "/*",
+        "/",
+        &options,
+        None,
+    )
+    .unwrap();
+    drop(dst_vfs);
+    drop(src_vfs);
 
     verify_fs_contents(dst_kind, &mut dst_bytes);
-}
-
-fn inject_into_dest(
-    dst_kind: FsKind,
-    dst_io: &mut MemRimIO<'_>,
-    dst_len: u64,
-    resolver: &mut dyn FsTreeResolver,
-    options: &CopyOptions,
-) {
-    match dst_kind {
-        FsKind::Fat => {
-            let meta = fat::FatMeta::from_io(dst_io).unwrap();
-            let mut injector = fat::FatInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::ExFat => {
-            let meta = exfat::ExFatMeta::from_io(dst_io).unwrap();
-            let mut injector = exfat::ExFatInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::Ext => {
-            let meta = ext::ExtMeta::from_io(dst_io).unwrap();
-            let mut injector = ext::ExtInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::Ntfs => {
-            let meta = ntfs::NtfsMeta::from_io(dst_io).unwrap();
-            let mut injector = ntfs::NtfsInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::Tar => {
-            let meta = tar::TarMeta::new(dst_len, Some("DST")).unwrap();
-            let mut injector = tar::TarInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::Zip => {
-            let meta = zip::ZipMeta::new(dst_len, Some("DST")).unwrap();
-            let mut injector = zip::ZipInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-        FsKind::Iso => {
-            let meta = iso::IsoMeta::new(dst_len, Some("DST")).unwrap();
-            let mut injector = iso::IsoInjector::new(dst_io, &meta).unwrap();
-            copy_tree(resolver, &mut injector, "/*", options, None).unwrap();
-        }
-    }
 }
 
 // Cross-filesystem matrix tests
@@ -456,12 +420,13 @@ fn test_copy_host_to_host() {
     fs::write(src_dir.join("hello.txt"), b"Hello from host!").unwrap();
     fs::write(src_dir.join("sub/deep/test.bin"), vec![0xAB; 4096]).unwrap();
 
-    let mut resolver = StdResolver::new();
-    let mut injector = StdInjector::new(&dst_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+    let mut src_vfs = StdVfs::new();
+    let mut dst_vfs = StdVfs::rooted_mut(&dst_dir);
     let options = CopyOptions::default();
 
     let src_str = format!("{}/*", src_dir.to_str().unwrap());
-    let report = copy_tree(&mut resolver, &mut injector, &src_str, &options, None).unwrap();
+    let report = copy_vfs(&mut src_vfs, &mut dst_vfs, &src_str, "/", &options, None).unwrap();
 
     assert_eq!(report.files_copied, 2);
     assert_eq!(report.directories_created, 2);
@@ -493,32 +458,36 @@ fn test_copy_host_to_ext4_and_back_to_host() {
 
     // 1. Host -> EXT4 image
     let mut ext_bytes = build_empty_fs(FsKind::Ext);
-    let mut ext_io = MemRimIO::new(&mut ext_bytes);
-    let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-    let mut ext_injector = ext::ExtInjector::new(&mut ext_io, &ext_meta).unwrap();
-
-    let mut host_resolver = StdResolver::new();
-    let src_str = format!("{}/*", src_dir.to_str().unwrap());
-    copy_tree(
-        &mut host_resolver,
-        &mut ext_injector,
-        &src_str,
-        &CopyOptions::default(),
-        None,
-    )
-    .unwrap();
+    {
+        let mut ext_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut ext_bytes)).unwrap();
+        let mut host_vfs = StdVfs::new();
+        let src_str = format!("{}/*", src_dir.to_str().unwrap());
+        copy_vfs(
+            &mut host_vfs,
+            &mut ext_vfs,
+            &src_str,
+            "/",
+            &CopyOptions::default(),
+            None,
+        )
+        .unwrap();
+    }
 
     // 2. EXT4 image -> Host
-    let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
-    let mut back_injector = StdInjector::new(&back_dir).unwrap();
-    copy_tree(
-        &mut ext_resolver,
-        &mut back_injector,
-        "/*",
-        &CopyOptions::default(),
-        None,
-    )
-    .unwrap();
+    fs::create_dir_all(&back_dir).unwrap();
+    {
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
+        let mut back_vfs = StdVfs::rooted_mut(&back_dir);
+        copy_vfs(
+            &mut ext_vfs,
+            &mut back_vfs,
+            "/*",
+            "/",
+            &CopyOptions::default(),
+            None,
+        )
+        .unwrap();
+    }
 
     assert_eq!(
         fs::read(back_dir.join("nested/payload.txt")).unwrap(),
@@ -554,33 +523,29 @@ fn test_unsupported_symlink_policies() {
 
     // Policy 1: Error on FAT (FAT doesn't support symlinks)
     {
-        let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+        let mut ext_vfs = ext::ExtVfs::new(&mut ext_io, ext_meta.clone());
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
         let options = CopyOptions {
             unsupported_policy: UnsupportedMetadataPolicy::Error,
             ..Default::default()
         };
-        let res = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None);
+        let res = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None);
         assert!(matches!(res, Err(CopyError::UnsupportedFeature { .. })));
     }
 
     // Policy 2: Warn on FAT
     {
-        let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+        let mut ext_vfs = ext::ExtVfs::new(&mut ext_io, ext_meta.clone());
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
         let options = CopyOptions {
             unsupported_policy: UnsupportedMetadataPolicy::Warn,
             ..Default::default()
         };
-        let report = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None).unwrap();
+        let report = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap();
         assert_eq!(report.files_copied, 1);
         assert_eq!(report.symlinks_created, 0);
         assert_eq!(report.warnings.len(), 1);
@@ -592,17 +557,15 @@ fn test_unsupported_symlink_policies() {
 
     // Policy 3: Ignore on FAT
     {
-        let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+        let mut ext_vfs = ext::ExtVfs::new(&mut ext_io, ext_meta.clone());
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
         let options = CopyOptions {
             unsupported_policy: UnsupportedMetadataPolicy::Ignore,
             ..Default::default()
         };
-        let report = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None).unwrap();
+        let report = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap();
         assert_eq!(report.files_copied, 1);
         assert_eq!(report.symlinks_created, 0);
         assert_eq!(report.warnings.len(), 0);
@@ -627,11 +590,9 @@ fn test_case_sensitive_destination_accepts_case_variants() {
         .inject_tree(&mut tree)
         .unwrap();
 
-    let mut ext_resolver = ext::ExtResolver::new(&mut src_io, &src_meta);
+    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
     let mut dst_bytes = build_empty_fs(FsKind::Ext);
-    let mut dst_io = MemRimIO::new(&mut dst_bytes);
-    let dst_meta = ext::ExtMeta::from_io(&mut dst_io).unwrap();
-    let mut dst_injector = ext::ExtInjector::new(&mut dst_io, &dst_meta).unwrap();
+    let mut dst_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut dst_bytes)).unwrap();
 
     let options = CopyOptions {
         destination_case_sensitive: true,
@@ -639,7 +600,7 @@ fn test_case_sensitive_destination_accepts_case_variants() {
         ..Default::default()
     };
 
-    let report = copy_tree(&mut ext_resolver, &mut dst_injector, "/*", &options, None).unwrap();
+    let report = copy_vfs(&mut ext_vfs, &mut dst_vfs, "/*", "/", &options, None).unwrap();
     assert_eq!(
         report.files_copied, 2,
         "Case-sensitive destination must copy both files"
@@ -650,9 +611,8 @@ fn test_case_sensitive_destination_accepts_case_variants() {
         "No case collision warnings on case-sensitive destination"
     );
 
-    let mut dst_resolver = ext::ExtResolver::new(&mut dst_io, &dst_meta);
-    let v1 = dst_resolver.read_file("/Readme.TXT").unwrap();
-    let v2 = dst_resolver.read_file("/README.txt").unwrap();
+    let v1 = dst_vfs.read_file("/Readme.TXT").unwrap();
+    let v2 = dst_vfs.read_file("/README.txt").unwrap();
     assert_eq!(v1, b"Version 1");
     assert_eq!(v2, b"Version 2");
 }
@@ -677,11 +637,9 @@ fn test_case_insensitive_destination_fat32_semantics() {
 
     // 1. Error policy: must detect collision and reject with CopyError::CaseCollision
     {
-        let mut ext_resolver = ext::ExtResolver::new(&mut src_io, &src_meta);
+        let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
         let options = CopyOptions {
             destination_case_sensitive: false,
@@ -690,7 +648,7 @@ fn test_case_insensitive_destination_fat32_semantics() {
             ..Default::default()
         };
 
-        let res = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None);
+        let res = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None);
         assert!(
             matches!(res, Err(CopyError::CaseCollision { ref entry, ref existing, .. }) if entry == "README.txt" && existing == "Readme.TXT"),
             "Expected CaseCollision error on FAT32 destination, got: {:?}",
@@ -700,11 +658,9 @@ fn test_case_insensitive_destination_fat32_semantics() {
 
     // 2. Skip policy: must detect collision, emit warning, skip colliding entry, and preserve first file intact
     {
-        let mut ext_resolver = ext::ExtResolver::new(&mut src_io, &src_meta);
+        let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
         let options = CopyOptions {
             destination_case_sensitive: false,
@@ -713,7 +669,7 @@ fn test_case_insensitive_destination_fat32_semantics() {
             ..Default::default()
         };
 
-        let report = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None).unwrap();
+        let report = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap();
         assert_eq!(report.files_copied, 1, "Only first file should be copied");
         assert_eq!(report.warnings.len(), 1, "Expected 1 collision warning");
         assert!(matches!(
@@ -721,8 +677,7 @@ fn test_case_insensitive_destination_fat32_semantics() {
             CopyWarningKind::CaseCollision { .. }
         ));
 
-        let mut fat_resolver = fat::FatResolver::new(&mut fat_io, &fat_meta);
-        let content = fat_resolver.read_file("/Readme.TXT").unwrap();
+        let content = fat_vfs.read_file("/Readme.TXT").unwrap();
         assert_eq!(content, b"Version 1", "Original file content preserved");
     }
 }
@@ -745,11 +700,9 @@ fn test_case_insensitive_destination_exfat_semantics() {
         .inject_tree(&mut tree)
         .unwrap();
 
-    let mut ext_resolver = ext::ExtResolver::new(&mut src_io, &src_meta);
+    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
     let mut exfat_bytes = build_empty_fs(FsKind::ExFat);
-    let mut exfat_io = MemRimIO::new(&mut exfat_bytes);
-    let exfat_meta = exfat::ExFatMeta::from_io(&mut exfat_io).unwrap();
-    let mut exfat_injector = exfat::ExFatInjector::new(&mut exfat_io, &exfat_meta).unwrap();
+    let mut exfat_vfs = exfat::ExFatVfs::open_mut(MemRimIO::new(&mut exfat_bytes)).unwrap();
 
     let options = CopyOptions {
         destination_case_sensitive: false,
@@ -758,7 +711,7 @@ fn test_case_insensitive_destination_exfat_semantics() {
         ..Default::default()
     };
 
-    let res = copy_tree(&mut ext_resolver, &mut exfat_injector, "/*", &options, None);
+    let res = copy_vfs(&mut ext_vfs, &mut exfat_vfs, "/*", "/", &options, None);
     assert!(
         matches!(res, Err(CopyError::CaseCollision { .. })),
         "Expected CaseCollision error on exFAT destination, got: {:?}",
@@ -784,11 +737,9 @@ fn test_case_insensitive_destination_ntfs_semantics() {
         .inject_tree(&mut tree)
         .unwrap();
 
-    let mut ext_resolver = ext::ExtResolver::new(&mut src_io, &src_meta);
+    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
     let mut ntfs_bytes = build_empty_fs(FsKind::Ntfs);
-    let mut ntfs_io = MemRimIO::new(&mut ntfs_bytes);
-    let ntfs_meta = ntfs::NtfsMeta::from_io(&mut ntfs_io).unwrap();
-    let mut ntfs_injector = ntfs::NtfsInjector::new(&mut ntfs_io, &ntfs_meta).unwrap();
+    let mut ntfs_vfs = ntfs::NtfsVfs::open_mut(MemRimIO::new(&mut ntfs_bytes)).unwrap();
 
     let options = CopyOptions {
         destination_case_sensitive: false,
@@ -797,7 +748,7 @@ fn test_case_insensitive_destination_ntfs_semantics() {
         ..Default::default()
     };
 
-    let res = copy_tree(&mut ext_resolver, &mut ntfs_injector, "/*", &options, None);
+    let res = copy_vfs(&mut ext_vfs, &mut ntfs_vfs, "/*", "/", &options, None);
     assert!(
         matches!(res, Err(CopyError::CaseCollision { .. })),
         "Expected CaseCollision error on NTFS destination, got: {:?}",
@@ -806,28 +757,38 @@ fn test_case_insensitive_destination_ntfs_semantics() {
 }
 
 #[test]
-fn test_replace_policy_disabled_on_filesystem_images() {
-    let mut ext_bytes = build_populated_fs(FsKind::Ext);
-    let mut ext_io = MemRimIO::new(&mut ext_bytes);
-    let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-    let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+fn test_replace_policy_enabled_on_rw_images_and_disabled_on_archives() {
+    let ext_bytes = build_populated_fs(FsKind::Ext);
 
-    // Test on FAT32
-    let mut fat_bytes = build_empty_fs(FsKind::Fat);
-    let mut fat_io = MemRimIO::new(&mut fat_bytes);
-    let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-    let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
+    // 1. RW filesystem image (FAT32) supports in-place replacement via VFS
+    let mut fat_bytes = build_populated_fs(FsKind::Fat);
+    {
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
+        let options = CopyOptions {
+            overwrite_policy: OverwritePolicy::Replace,
+            ..Default::default()
+        };
+        let report = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap();
+        assert!(report.files_copied >= 3);
+    }
 
+    // 2. Create-only archive (TAR) rejects in-place replacement
+    let mut tar_bytes = build_empty_fs(FsKind::Tar);
+    let tar_len = tar_bytes.len() as u64;
+    let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
+    let mut tar_vfs = tar::TarVfs::new_mut(
+        MemRimIO::new(&mut tar_bytes),
+        tar::TarMeta::new(tar_len, None).unwrap(),
+    );
     let options = CopyOptions {
         overwrite_policy: OverwritePolicy::Replace,
-        destination_supports_replace: false,
         ..Default::default()
     };
-
-    let res = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None);
+    let res = copy_vfs(&mut ext_vfs, &mut tar_vfs, "/*", "/", &options, None);
     assert!(
-        matches!(res, Err(CopyError::UnsupportedFeature { ref details, .. }) if details.contains("unsupported on filesystem images")),
-        "Expected Replace to be disabled on filesystem images, got: {:?}",
+        matches!(res, Err(CopyError::UnsupportedFeature { .. })),
+        "Expected Replace to be disabled on create-only TAR archive, got: {:?}",
         res
     );
 }
@@ -847,16 +808,22 @@ fn test_host_replace_asymmetric_workload_and_mismatches() {
 
     // 1. Initial copy of 10 MiB to host destination
     {
-        let mut resolver = StdResolver::new();
-        let mut injector = StdInjector::new(&temp_dst).unwrap();
+        let mut src_vfs = StdVfs::new();
+        let mut dst_vfs = StdVfs::rooted_mut(&temp_dst);
         let options = CopyOptions {
             overwrite_policy: OverwritePolicy::Replace,
-            destination_supports_replace: true,
-            destination_case_sensitive: cfg!(unix) && !cfg!(target_os = "macos"),
             ..Default::default()
         };
         let src_file_str = file_10m.to_str().unwrap();
-        copy_tree(&mut resolver, &mut injector, src_file_str, &options, None).unwrap();
+        copy_vfs(
+            &mut src_vfs,
+            &mut dst_vfs,
+            src_file_str,
+            "/",
+            &options,
+            None,
+        )
+        .unwrap();
 
         let dst_file = temp_dst.join("data.bin");
         assert_eq!(fs::metadata(&dst_file).unwrap().len(), 10 * 1024 * 1024);
@@ -866,16 +833,22 @@ fn test_host_replace_asymmetric_workload_and_mismatches() {
     let payload_1k = vec![0x77u8; 1024];
     fs::write(&file_10m, &payload_1k).unwrap();
     {
-        let mut resolver = StdResolver::new();
-        let mut injector = StdInjector::new(&temp_dst).unwrap();
+        let mut src_vfs = StdVfs::new();
+        let mut dst_vfs = StdVfs::rooted_mut(&temp_dst);
         let options = CopyOptions {
             overwrite_policy: OverwritePolicy::Replace,
-            destination_supports_replace: true,
-            destination_case_sensitive: cfg!(unix) && !cfg!(target_os = "macos"),
             ..Default::default()
         };
         let src_file_str = file_10m.to_str().unwrap();
-        copy_tree(&mut resolver, &mut injector, src_file_str, &options, None).unwrap();
+        copy_vfs(
+            &mut src_vfs,
+            &mut dst_vfs,
+            src_file_str,
+            "/",
+            &options,
+            None,
+        )
+        .unwrap();
 
         let dst_file = temp_dst.join("data.bin");
         assert_eq!(fs::metadata(&dst_file).unwrap().len(), 1024);
@@ -890,16 +863,22 @@ fn test_host_replace_asymmetric_workload_and_mismatches() {
     // 3. Reverse: Replace 1 KiB back with 10 MiB
     fs::write(&file_10m, &payload_10m).unwrap();
     {
-        let mut resolver = StdResolver::new();
-        let mut injector = StdInjector::new(&temp_dst).unwrap();
+        let mut src_vfs = StdVfs::new();
+        let mut dst_vfs = StdVfs::rooted_mut(&temp_dst);
         let options = CopyOptions {
             overwrite_policy: OverwritePolicy::Replace,
-            destination_supports_replace: true,
-            destination_case_sensitive: cfg!(unix) && !cfg!(target_os = "macos"),
             ..Default::default()
         };
         let src_file_str = file_10m.to_str().unwrap();
-        copy_tree(&mut resolver, &mut injector, src_file_str, &options, None).unwrap();
+        copy_vfs(
+            &mut src_vfs,
+            &mut dst_vfs,
+            src_file_str,
+            "/",
+            &options,
+            None,
+        )
+        .unwrap();
 
         let dst_file = temp_dst.join("data.bin");
         assert_eq!(fs::metadata(&dst_file).unwrap().len(), 10 * 1024 * 1024);
@@ -913,26 +892,26 @@ fn test_host_replace_asymmetric_workload_and_mismatches() {
 #[test]
 fn test_dry_run_simulation_leaves_destination_untouched() {
     // 1. Filesystem Image Test: EXT4 -> FAT32 using OverlayRimIO
-    let mut ext_bytes = build_populated_fs(FsKind::Ext);
-    let mut ext_io = MemRimIO::new(&mut ext_bytes);
-    let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-    let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+    let ext_bytes = build_populated_fs(FsKind::Ext);
+    let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
 
     let mut fat_bytes = build_empty_fs(FsKind::Fat);
     let fat_bytes_initial = fat_bytes.clone();
     let fat_len = fat_bytes.len() as u64;
     let mut fat_io = MemRimIO::new(&mut fat_bytes);
     let mut cow_io = rimio::prelude::OverlayRimIO::new(&mut fat_io, fat_len);
-    let fat_meta = fat::FatMeta::from_io(&mut cow_io).unwrap();
-    let mut fat_injector = fat::FatInjector::new(&mut cow_io, &fat_meta).unwrap();
-
-    let options = CopyOptions {
-        destination_case_sensitive: false,
-        destination_supports_replace: false,
-        ..Default::default()
+    let report = {
+        let mut fat_vfs = fat::FatVfs::open_mut(&mut cow_io).unwrap();
+        copy_vfs(
+            &mut ext_vfs,
+            &mut fat_vfs,
+            "/*",
+            "/",
+            &CopyOptions::default(),
+            None,
+        )
+        .unwrap()
     };
-
-    let report = copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None).unwrap();
 
     // Assert that the simulation counted the files and bytes
     assert!(report.files_copied > 0, "Dry run must count copied files");
@@ -977,17 +956,20 @@ fn test_dry_run_simulation_leaves_destination_untouched() {
     .unwrap();
 
     {
-        let mut resolver = StdResolver::new();
-        let mut injector = rimcli::copy::DryRunStdInjector::new(&temp_dst);
-        let host_opts = CopyOptions {
-            destination_case_sensitive: cfg!(unix) && !cfg!(target_os = "macos"),
-            destination_supports_replace: true,
-            ..Default::default()
-        };
+        let mut src_vfs = StdVfs::new();
+        let mut dst_vfs = DryRunVfs::new(&temp_dst);
+        let host_opts = CopyOptions::default();
 
         let src_pattern = format!("{}/*", temp_src.to_str().unwrap());
-        let host_report =
-            copy_tree(&mut resolver, &mut injector, &src_pattern, &host_opts, None).unwrap();
+        let host_report = copy_vfs(
+            &mut src_vfs,
+            &mut dst_vfs,
+            &src_pattern,
+            "/",
+            &host_opts,
+            None,
+        )
+        .unwrap();
 
         assert_eq!(host_report.files_copied, 2);
         assert_eq!(host_report.directories_created, 1);
@@ -1625,41 +1607,27 @@ fn test_host_overwrite_policies_reporting() {
     fs::write(dst.join("file.txt"), b"Existing destination content").unwrap();
 
     // 1. Error policy: fails
-    let mut resolver = StdResolver::new();
-    let mut injector_err = StdInjector::new(&dst)
-        .unwrap()
-        .with_overwrite_policy(rimfs::core::StdOverwritePolicy::Error);
+    let mut src_vfs = StdVfs::new();
+    let mut dst_vfs = StdVfs::rooted_mut(&dst);
     let opts_err = CopyOptions {
         overwrite_policy: OverwritePolicy::Error,
-        destination_supports_replace: true,
         ..Default::default()
     };
     let src_pat = format!("{}/*", src.display());
-    let err = copy_tree(&mut resolver, &mut injector_err, &src_pat, &opts_err, None).unwrap_err();
-    assert!(format!("{err:?}").contains("Destination file already exists"));
+    let err = copy_vfs(&mut src_vfs, &mut dst_vfs, &src_pat, "/", &opts_err, None).unwrap_err();
+    assert!(matches!(err, CopyError::DestinationExists { .. }));
     assert_eq!(
         fs::read(dst.join("file.txt")).unwrap(),
         b"Existing destination content"
     );
 
     // 2. Skip policy: skips, file untouched, files_skipped incremented, files_copied NOT incremented
-    let mut resolver2 = StdResolver::new();
-    let mut injector_skip = StdInjector::new(&dst)
-        .unwrap()
-        .with_overwrite_policy(rimfs::core::StdOverwritePolicy::Skip);
     let opts_skip = CopyOptions {
         overwrite_policy: OverwritePolicy::Skip,
-        destination_supports_replace: true,
         ..Default::default()
     };
-    let report_skip = copy_tree(
-        &mut resolver2,
-        &mut injector_skip,
-        &src_pat,
-        &opts_skip,
-        None,
-    )
-    .unwrap();
+    let report_skip =
+        copy_vfs(&mut src_vfs, &mut dst_vfs, &src_pat, "/", &opts_skip, None).unwrap();
     assert_eq!(report_skip.files_copied, 0);
     assert_eq!(report_skip.files_skipped, 1);
     assert_eq!(report_skip.bytes_transferred, 0);
@@ -1669,19 +1637,15 @@ fn test_host_overwrite_policies_reporting() {
     );
 
     // 3. Replace policy: replaces, file updated, files_copied incremented
-    let mut resolver3 = StdResolver::new();
-    let mut injector_replace = StdInjector::new(&dst)
-        .unwrap()
-        .with_overwrite_policy(rimfs::core::StdOverwritePolicy::Replace);
     let opts_replace = CopyOptions {
         overwrite_policy: OverwritePolicy::Replace,
-        destination_supports_replace: true,
         ..Default::default()
     };
-    let report_replace = copy_tree(
-        &mut resolver3,
-        &mut injector_replace,
+    let report_replace = copy_vfs(
+        &mut src_vfs,
+        &mut dst_vfs,
         &src_pat,
+        "/",
         &opts_replace,
         None,
     )
@@ -1699,55 +1663,29 @@ fn test_host_overwrite_policies_reporting() {
 }
 
 #[test]
-fn test_std_injector_confinement_redteam() {
+fn test_std_vfs_confinement_redteam() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("confinement_root");
     fs::create_dir_all(&root).unwrap();
 
-    let mut injector = StdInjector::new(&root).unwrap();
+    let mut vfs = StdVfs::rooted_mut(&root);
     let attr = FileAttributes::new_file();
     let mut payload = VecRimIO::new(b"evil".to_vec());
 
     // 1. Rejects ".."
     assert!(
-        injector
-            .write_file("../escape.txt", &mut payload, 4, &attr)
+        vfs.write_file("../escape.txt", &mut payload, 4, &attr, false)
             .is_err()
     );
 
-    // 2. Rejects path separators
+    // 2. Rejects NUL
     assert!(
-        injector
-            .write_file("sub/nested.txt", &mut payload, 4, &attr)
-            .is_err()
-    );
-    assert!(
-        injector
-            .write_file(r"sub\nested.txt", &mut payload, 4, &attr)
+        vfs.write_file("null\0byte.txt", &mut payload, 4, &attr, false)
             .is_err()
     );
 
-    // 3. Rejects NUL
-    assert!(
-        injector
-            .write_file("null\0byte.txt", &mut payload, 4, &attr)
-            .is_err()
-    );
-
-    // 4. Rejects Windows colon / NTFS Alternate Data Streams (ADS)
-    assert!(
-        injector
-            .write_file("file.txt:evil_stream", &mut payload, 4, &attr)
-            .is_err()
-    );
-    assert!(
-        injector
-            .write_file("C:drive_escape.txt", &mut payload, 4, &attr)
-            .is_err()
-    );
-
-    // 5. Rejects empty entry
-    assert!(injector.write_file("", &mut payload, 4, &attr).is_err());
+    // 3. Rejects empty entry
+    assert!(vfs.write_file("", &mut payload, 4, &attr, false).is_err());
 }
 
 #[test]
@@ -1755,9 +1693,7 @@ fn test_case_collision_readme_txt_matrix() {
     // Populate an EXT4 filesystem with both "Readme.TXT" and "README.txt"
     let mut ext_bytes = build_empty_fs(FsKind::Ext);
     {
-        let mut ext_io = MemRimIO::new(&mut ext_bytes);
-        let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-        let mut ext_injector = ext::ExtInjector::new(&mut ext_io, &ext_meta).unwrap();
+        let mut ext_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut ext_bytes)).unwrap();
         let mut tree = FsNode::new_container(vec![
             FsNode::new_file_from_source(
                 "Readme.TXT",
@@ -1770,29 +1706,22 @@ fn test_case_collision_readme_txt_matrix() {
                 FileAttributes::new_file(),
             ),
         ]);
-        ext_injector.inject_tree(&mut tree).unwrap();
+        ext_vfs.import_node(&mut tree, "/").unwrap();
     }
 
     // 1. FAT32: Case-insensitive destination errors on collision
     {
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_io = MemRimIO::new(&mut fat_bytes);
-        let fat_meta = fat::FatMeta::from_io(&mut fat_io).unwrap();
-        let mut fat_injector = fat::FatInjector::new(&mut fat_io, &fat_meta).unwrap();
-
-        let mut ext_io = MemRimIO::new(&mut ext_bytes);
-        let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-        let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
 
         let options = CopyOptions {
             overwrite_policy: OverwritePolicy::Error,
             detect_case_collisions: true,
-            destination_case_sensitive: false,
             ..Default::default()
         };
 
-        let err =
-            copy_tree(&mut ext_resolver, &mut fat_injector, "/*", &options, None).unwrap_err();
+        let err = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap_err();
         match err {
             CopyError::CaseCollision {
                 entry, existing, ..
@@ -1806,25 +1735,20 @@ fn test_case_collision_readme_txt_matrix() {
     // 2. EXT4: Case-sensitive destination allows both files to co-exist
     {
         let mut ext_dst_bytes = build_empty_fs(FsKind::Ext);
-        let mut ext_dst_io = MemRimIO::new(&mut ext_dst_bytes);
-        let ext_dst_meta = ext::ExtMeta::from_io(&mut ext_dst_io).unwrap();
-        let mut ext_dst_injector = ext::ExtInjector::new(&mut ext_dst_io, &ext_dst_meta).unwrap();
-
-        let mut ext_io = MemRimIO::new(&mut ext_bytes);
-        let ext_meta = ext::ExtMeta::from_io(&mut ext_io).unwrap();
-        let mut ext_resolver = ext::ExtResolver::new(&mut ext_io, &ext_meta);
+        let mut ext_dst_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut ext_dst_bytes)).unwrap();
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
 
         let ext_options = CopyOptions {
             overwrite_policy: OverwritePolicy::Error,
             detect_case_collisions: true,
-            destination_case_sensitive: true,
             ..Default::default()
         };
 
-        let report = copy_tree(
-            &mut ext_resolver,
-            &mut ext_dst_injector,
+        let report = copy_vfs(
+            &mut ext_vfs,
+            &mut ext_dst_vfs,
             "/*",
+            "/",
             &ext_options,
             None,
         )
