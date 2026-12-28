@@ -9,6 +9,8 @@
 //! Designed to be shared across CLI commands, `rim shell` (REPL),
 //! TUI (`ratatui`), and future GUI frontends.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
@@ -17,7 +19,7 @@ use rimfs::core::checker::VerifyReport;
 use rimfs::core::vfs::{FsRegistry, FsVfs, FsVfsMut};
 use rimimg::{ImageFormat, open_image_io, open_image_read_io};
 use rimio::prelude::{
-    BoundedRimIO, FileRimIO, OverlayRimIO, ReadOnlyFileRimIO, RimIOResult, RimRead,
+    BoundedRimIO, FileRimIO, ReadOnlyFileRimIO, RimIO, RimIOResult, RimRead, RimWrite,
 };
 use rimpart::scan_disk_with_sector;
 use rimpart::scanner::{DiskInfo, PartitionInfo};
@@ -79,6 +81,141 @@ impl RimRead for BoundedRimRead<'_> {
     }
 }
 
+const SANDBOX_PAGE_SIZE: usize = 4096;
+
+/// Persistent copy-on-write overlay view over a read-only base slice, backed by
+/// a shared `BTreeMap` of dirty 4 KiB pages stored in [`DiskSession`].
+struct SessionSandboxIO<'a> {
+    base: &'a mut dyn RimRead,
+    pages: &'a RefCell<BTreeMap<u64, Box<[u8]>>>,
+    region_offset: u64,
+    region_len: u64,
+    partition_offset: u64,
+}
+
+impl<'a> SessionSandboxIO<'a> {
+    fn new(
+        base: &'a mut dyn RimRead,
+        pages: &'a RefCell<BTreeMap<u64, Box<[u8]>>>,
+        region_offset: u64,
+        region_len: u64,
+    ) -> Self {
+        Self {
+            base,
+            pages,
+            region_offset,
+            region_len,
+            partition_offset: 0,
+        }
+    }
+
+    fn load_page_from_base(&mut self, page_idx: u64) -> RimIOResult<Box<[u8]>> {
+        let mut page = vec![0u8; SANDBOX_PAGE_SIZE].into_boxed_slice();
+        let abs_start = page_idx * SANDBOX_PAGE_SIZE as u64;
+        let base_total = self.base.total_size().unwrap_or(u64::MAX);
+        if abs_start < base_total {
+            let avail = (base_total - abs_start).min(SANDBOX_PAGE_SIZE as u64) as usize;
+            self.base.read_at(abs_start, &mut page[..avail])?;
+        }
+        Ok(page)
+    }
+}
+
+impl RimRead for SessionSandboxIO<'_> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+        let rel = self
+            .partition_offset
+            .checked_add(offset)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        let end = rel
+            .checked_add(buf.len() as u64)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        if end > self.region_len {
+            return Err(rimio::RimIOError::OutOfBounds);
+        }
+
+        let mut abs = self
+            .region_offset
+            .checked_add(rel)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        let mut written = 0usize;
+        while written < buf.len() {
+            let page_idx = abs / SANDBOX_PAGE_SIZE as u64;
+            let in_page = (abs % SANDBOX_PAGE_SIZE as u64) as usize;
+            let chunk = (SANDBOX_PAGE_SIZE - in_page).min(buf.len() - written);
+
+            let pages = self.pages.borrow();
+            if let Some(page) = pages.get(&page_idx) {
+                buf[written..written + chunk].copy_from_slice(&page[in_page..in_page + chunk]);
+            } else {
+                drop(pages);
+                self.base.read_at(abs, &mut buf[written..written + chunk])?;
+            }
+            abs += chunk as u64;
+            written += chunk;
+        }
+        Ok(())
+    }
+
+    fn total_size(&mut self) -> RimIOResult<u64> {
+        Ok(self.region_len.saturating_sub(self.partition_offset))
+    }
+}
+
+impl RimWrite for SessionSandboxIO<'_> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> RimIOResult {
+        let rel = self
+            .partition_offset
+            .checked_add(offset)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        let end = rel
+            .checked_add(data.len() as u64)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        if end > self.region_len {
+            return Err(rimio::RimIOError::OutOfBounds);
+        }
+
+        let mut abs = self
+            .region_offset
+            .checked_add(rel)
+            .ok_or(rimio::RimIOError::OutOfBounds)?;
+        let mut read = 0usize;
+        while read < data.len() {
+            let page_idx = abs / SANDBOX_PAGE_SIZE as u64;
+            let in_page = (abs % SANDBOX_PAGE_SIZE as u64) as usize;
+            let chunk = (SANDBOX_PAGE_SIZE - in_page).min(data.len() - read);
+
+            let has_page = self.pages.borrow().contains_key(&page_idx);
+            if !has_page {
+                let page = self.load_page_from_base(page_idx)?;
+                self.pages.borrow_mut().insert(page_idx, page);
+            }
+            let mut pages = self.pages.borrow_mut();
+            let page = pages.get_mut(&page_idx).unwrap();
+            page[in_page..in_page + chunk].copy_from_slice(&data[read..read + chunk]);
+
+            abs += chunk as u64;
+            read += chunk;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> RimIOResult {
+        Ok(())
+    }
+}
+
+impl RimIO for SessionSandboxIO<'_> {
+    fn set_offset(&mut self, offset: u64) -> u64 {
+        self.partition_offset = offset;
+        offset
+    }
+
+    fn partition_offset(&self) -> u64 {
+        self.partition_offset
+    }
+}
+
 /// Reusable disk image session encapsulating container format, partition table,
 /// access mode, and modular [`FsRegistry`].
 pub struct DiskSession {
@@ -90,6 +227,7 @@ pub struct DiskSession {
     scan: Option<DiskInfo>,
     registry: FsRegistry,
     hint: Option<String>,
+    sandbox_pages: RefCell<BTreeMap<u64, Box<[u8]>>>,
 }
 
 impl DiskSession {
@@ -124,6 +262,7 @@ impl DiskSession {
             scan,
             registry: rimfs::default_registry(),
             hint,
+            sandbox_pages: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -319,11 +458,17 @@ impl DiskSession {
         } else {
             None
         };
-        let bounded = BoundedRimRead::new(&mut img_io, offset, len);
-        let mut vfs = self
-            .registry
-            .open_read(Box::new(bounded), hint)
-            .map_err(|e| anyhow::anyhow!("Failed to open filesystem: {e}"))?;
+        let mut vfs = if self.mode == SessionMode::Sandbox {
+            let sandbox_io = SessionSandboxIO::new(&mut img_io, &self.sandbox_pages, offset, len);
+            self.registry
+                .open_read(Box::new(sandbox_io), hint)
+                .map_err(|e| anyhow::anyhow!("Failed to open filesystem: {e}"))?
+        } else {
+            let bounded = BoundedRimRead::new(&mut img_io, offset, len);
+            self.registry
+                .open_read(Box::new(bounded), hint)
+                .map_err(|e| anyhow::anyhow!("Failed to open filesystem: {e}"))?
+        };
         f(vfs.as_mut())
     }
 
@@ -370,11 +515,11 @@ impl DiskSession {
                 let mut ro_io = ReadOnlyFileRimIO::from_file(file)?;
                 let mut img_io = open_image_read_io(&mut ro_io)
                     .map_err(|e| anyhow::anyhow!("Failed to open container: {e}"))?;
-                let bounded = BoundedRimRead::new(&mut img_io, offset, len);
-                let overlay = OverlayRimIO::new(bounded, len);
+                let sandbox_io =
+                    SessionSandboxIO::new(&mut img_io, &self.sandbox_pages, offset, len);
                 let mut vfs = self
                     .registry
-                    .open_mut(Box::new(overlay), hint)
+                    .open_mut(Box::new(sandbox_io), hint)
                     .map_err(|e| anyhow::anyhow!("Failed to open sandbox filesystem: {e}"))?;
                 f(vfs.as_mut())
             }
@@ -393,9 +538,17 @@ impl DiskSession {
         } else {
             None
         };
-        let mut bounded = BoundedRimRead::new(&mut img_io, offset, len);
-        self.registry
-            .check(&mut bounded, hint)
-            .map_err(|e| anyhow::anyhow!("Integrity check failed: {e}"))
+        if self.mode == SessionMode::Sandbox {
+            let mut sandbox_io =
+                SessionSandboxIO::new(&mut img_io, &self.sandbox_pages, offset, len);
+            self.registry
+                .check(&mut sandbox_io, hint)
+                .map_err(|e| anyhow::anyhow!("Integrity check failed: {e}"))
+        } else {
+            let mut bounded = BoundedRimRead::new(&mut img_io, offset, len);
+            self.registry
+                .check(&mut bounded, hint)
+                .map_err(|e| anyhow::anyhow!("Integrity check failed: {e}"))
+        }
     }
 }
