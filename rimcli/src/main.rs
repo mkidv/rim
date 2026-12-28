@@ -83,6 +83,15 @@ fn main() -> anyhow::Result<()> {
         Commands::Stat { target } => {
             commands::vfs_cmds::run_stat(&target)?;
         }
+        Commands::Shell {
+            image,
+            partition,
+            rw,
+            sandbox,
+            ui,
+        } => {
+            commands::shell::run(&image, partition, rw, sandbox, ui)?;
+        }
     }
 
     Ok(())

@@ -165,4 +165,26 @@ pub enum Commands {
         /// Target endpoint: `<image>:[partition]:<path>`
         target: String,
     },
+
+    /// Interactive filesystem shell (and optional TUI explorer with `--ui`)
+    Shell {
+        /// Target disk image file
+        image: PathBuf,
+
+        /// Initial 1-based partition index to select
+        #[arg(short, long)]
+        partition: Option<usize>,
+
+        /// Open image in read-write mode (default is read-only)
+        #[arg(long)]
+        rw: bool,
+
+        /// Open image in in-memory sandbox mode (OverlayRimIO; base file untouched)
+        #[arg(long)]
+        sandbox: bool,
+
+        /// Launch interactive ratatui Explorer TUI (requires `--features ui`)
+        #[arg(long)]
+        ui: bool,
+    },
 }

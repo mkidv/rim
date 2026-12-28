@@ -8,4 +8,7 @@ pub mod copy;
 pub mod generate;
 pub mod inspect;
 pub mod partition;
+pub mod shell;
+#[cfg(feature = "ui")]
+pub mod shell_ui;
 pub mod vfs_cmds;
