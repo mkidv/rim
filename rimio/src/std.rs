@@ -285,11 +285,11 @@ impl From<Error> for RimIOError {
         match e.kind() {
             std::io::ErrorKind::UnexpectedEof => RimIOError::OutOfBounds,
             std::io::ErrorKind::WriteZero => RimIOError::OutOfBounds,
-            std::io::ErrorKind::PermissionDenied => RimIOError::Other("Permission denied"),
-            std::io::ErrorKind::NotFound => RimIOError::Other("Not found"),
-            std::io::ErrorKind::AlreadyExists => RimIOError::Other("Already exists"),
             std::io::ErrorKind::Unsupported => RimIOError::Unsupported,
-            _ => RimIOError::Other("I/O error"),
+            kind => RimIOError::StdIo {
+                kind,
+                raw_os_error: e.raw_os_error(),
+            },
         }
     }
 }
@@ -300,6 +300,67 @@ mod test {
     use crate::prelude::*;
     use crate::test_suite::*;
     use tempfile::tempfile;
+
+    #[test]
+    fn std_io_errors_retain_the_kind_and_native_code() {
+        use std::io::ErrorKind;
+
+        let full = RimIOError::from(Error::from(ErrorKind::StorageFull));
+        assert_eq!(
+            full,
+            RimIOError::StdIo {
+                kind: ErrorKind::StorageFull,
+                raw_os_error: None,
+            }
+        );
+        assert_eq!(full.msg(), "Storage full");
+        assert!(format!("{full:?}").contains("StorageFull"));
+        assert_eq!(
+            RimIOError::from(Error::from(ErrorKind::UnexpectedEof)),
+            RimIOError::OutOfBounds
+        );
+        assert_eq!(
+            RimIOError::from(Error::from(ErrorKind::WriteZero)),
+            RimIOError::OutOfBounds
+        );
+        assert_eq!(
+            RimIOError::from(Error::from(ErrorKind::Unsupported)),
+            RimIOError::Unsupported
+        );
+
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        {
+            #[cfg(target_os = "windows")]
+            let code = 112; // ERROR_DISK_FULL
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let code = 28; // ENOSPC
+            let native = RimIOError::from(Error::from_raw_os_error(code));
+            assert_eq!(
+                native,
+                RimIOError::StdIo {
+                    kind: ErrorKind::StorageFull,
+                    raw_os_error: Some(code),
+                }
+            );
+            assert!(native.to_string().contains(&code.to_string()));
+        }
+    }
+
+    #[test]
+    fn file_rimio_retains_os_errors_from_failed_writes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let read_only = std::fs::File::open(file.path()).unwrap();
+        let mut io = FileRimIO::new(read_only);
+
+        let error = io.write_at(0, b"test").unwrap_err();
+        assert!(matches!(
+            error,
+            RimIOError::StdIo {
+                raw_os_error: Some(_),
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn test_std_rimio_suite() {

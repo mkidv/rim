@@ -135,15 +135,10 @@ impl RimIOSetLen for MmapRimIO {
         self.mmap = None;
 
         let abs_new_len = checked_add_offset(self.partition_offset, new_len)?;
-        self.file
-            .set_len(abs_new_len)
-            .map_err(|_| RimIOError::Other("Failed to set file length"))?;
+        self.file.set_len(abs_new_len)?;
 
         if abs_new_len > 0 {
-            let mmap = unsafe {
-                MmapMut::map_mut(&self.file)
-                    .map_err(|_| RimIOError::Other("Failed to remap file"))?
-            };
+            let mmap = unsafe { MmapMut::map_mut(&self.file)? };
             self.mmap = Some(mmap);
         }
 
