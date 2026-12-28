@@ -23,11 +23,13 @@ use crate::upcase::UpcaseHandle;
 use crate::view::attr_view::{AttrRef, AttrView};
 use crate::view::mft_view::MftRecordView;
 
+type CachedDirEntry = (String, u64, FileAttributes, Option<u64>);
+
 pub struct NtfsResolver<'a, IO: RimRead + ?Sized> {
     pub io: &'a mut IO,
     pub meta: &'a NtfsMeta,
     upcase: UpcaseHandle,
-    dir_cache: BTreeMap<u64, Vec<(String, u64, FileAttributes)>>,
+    dir_cache: BTreeMap<u64, Vec<CachedDirEntry>>,
     mft_cache: BTreeMap<u64, Vec<u8>>,
     mft_runs: Vec<crate::view::runlist::NtfsRun>,
 }
@@ -388,7 +390,12 @@ impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
         Ok(self
             .dir_cache
             .get(&record_number)
-            .cloned()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(name, mft_num, attr, _)| (name.clone(), *mft_num, attr.clone()))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -399,56 +406,23 @@ impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         crate::ensure!(found, FsResolverError::NotFound);
 
-        let raw_entries = self.read_directory_entries(mft_num)?;
-        let mut out = Vec::with_capacity(raw_entries.len());
-        for (name, child_mft, _cached_attr) in raw_entries {
-            let record = self.read_mft_record(child_mft)?;
-            let view = MftRecordView::new(&record)
-                .map_err(|_| FsResolverError::Invalid("Failed to parse MFT record"))?;
-            let is_dir = view.is_dir();
-            let mut attr = if is_dir {
-                FileAttributes::new_dir()
-            } else {
-                FileAttributes::new_file()
-            };
-            if let Ok(Some(std_info_attr)) = view.find(NtfsAttributeType::StandardInformation)
-                && let Ok(AttrView::Resident { value, .. }) = std_info_attr.as_view()
-                && let Ok((std_info, _)) = StandardInformationHeader::ref_from_prefix(value)
-            {
-                let flags = NtfsFileAttributes::from_bits_truncate(std_info.file_attributes.get());
-                attr.read_only = flags.contains(NtfsFileAttributes::READ_ONLY);
-                attr.hidden = flags.contains(NtfsFileAttributes::HIDDEN);
-                attr.system = flags.contains(NtfsFileAttributes::SYSTEM);
-                attr.archive = flags.contains(NtfsFileAttributes::ARCHIVE);
-                attr.created =
-                    crate::utils::ntfs_time_to_offset_date_time(std_info.creation_time.get());
-                attr.modified =
-                    crate::utils::ntfs_time_to_offset_date_time(std_info.modification_time.get());
-                attr.accessed =
-                    crate::utils::ntfs_time_to_offset_date_time(std_info.access_time.get());
-            }
-            let size = if is_dir {
-                None
-            } else {
-                let sz = match view.find(NtfsAttributeType::Data) {
-                    Ok(Some(data_attr)) => match data_attr.as_view() {
-                        Ok(AttrView::Resident { value, .. }) => value.len() as u64,
-                        Ok(AttrView::NonResident { data_size, .. }) => data_size,
-                        Err(_) => 0,
-                    },
-                    _ => 0,
-                };
-                Some(sz)
-            };
-            out.push((name, attr, size));
-        }
-        Ok(out)
+        self.load_directory_entries(mft_num)?;
+        Ok(self
+            .dir_cache
+            .get(&mft_num)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(name, _, attr, size)| (name.clone(), attr.clone(), *size))
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
     fn parse_entries_from_node_header(
         &self,
         buf: &[u8],
-        entries: &mut Vec<(String, u64, FileAttributes)>,
+        entries: &mut Vec<CachedDirEntry>,
     ) -> FsResolverResult<()> {
         let node_header = IndexNodeHeader::ref_from_prefix(buf)
             .map_err(|_| FsResolverError::Invalid("Failed to read Index Node Header"))?
@@ -508,19 +482,38 @@ impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
                 if let Ok(name) = String::from_utf16(&name_u16)
                     && name != "."
                 {
-                    let is_dir = (fn_attr.file_attributes.get()
+                    let raw_flags = fn_attr.file_attributes.get();
+                    let is_dir = (raw_flags
                         & (NtfsFileAttributes::DIRECTORY.bits()
                             | NtfsFileAttributes::I30_INDEX.bits()))
                         != 0;
-                    let attr = if is_dir {
+                    let flags = NtfsFileAttributes::from_bits_truncate(raw_flags);
+                    let mut attr = if is_dir {
                         FileAttributes::new_dir()
                     } else {
                         FileAttributes::new_file()
                     };
+                    attr.read_only = flags.contains(NtfsFileAttributes::READ_ONLY);
+                    attr.hidden = flags.contains(NtfsFileAttributes::HIDDEN);
+                    attr.system = flags.contains(NtfsFileAttributes::SYSTEM);
+                    attr.archive = flags.contains(NtfsFileAttributes::ARCHIVE);
+                    attr.created =
+                        crate::utils::ntfs_time_to_offset_date_time(fn_attr.creation_time.get());
+                    attr.modified = crate::utils::ntfs_time_to_offset_date_time(
+                        fn_attr.modification_time.get(),
+                    );
+                    attr.accessed =
+                        crate::utils::ntfs_time_to_offset_date_time(fn_attr.access_time.get());
+
+                    let size = if is_dir {
+                        None
+                    } else {
+                        Some(fn_attr.data_size.get())
+                    };
 
                     let (mft_num, _) =
                         crate::mft::parse_mft_reference(entry_header.mft_reference.get());
-                    entries.push((name, mft_num, attr));
+                    entries.push((name, mft_num, attr, size));
                 }
             }
 
@@ -583,7 +576,7 @@ impl<'a, IO: RimRead + ?Sized> WalkerDataSource for NtfsResolver<'a, IO> {
 
         let target_u16: Vec<u16> = name.encode_utf16().collect();
         if let Some(entries) = self.dir_cache.get(&dir_mft) {
-            for (entry_name, mft_num, attr) in entries {
+            for (entry_name, mft_num, attr, _) in entries {
                 if eq_utf8_to_utf16_upcase(entry_name, &target_u16, &self.upcase) {
                     return Ok(Some(NtfsDirEntry {
                         name: entry_name.clone(),
@@ -613,7 +606,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
 
         self.load_directory_entries(mft_num)?;
         let entries = self.dir_cache.get(&mft_num).unwrap();
-        Ok(entries.iter().map(|(name, _, _)| name.clone()).collect())
+        Ok(entries.iter().map(|(name, _, _, _)| name.clone()).collect())
     }
 
     fn open_file<'c>(
