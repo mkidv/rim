@@ -158,9 +158,10 @@ impl FsDriver for ZipFsDriver {
         ))
     }
 
-    fn check(&self, _io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        Err(FsVfsError::Unsupported(
-            "ZIP read-only checker via RimRead not yet implemented",
-        ))
+    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
+        use crate::core::checker::FsChecker;
+        let meta = ZipMeta::from_io(io)?;
+        let mut checker = crate::checker::ZipChecker::new(io, &meta);
+        Ok(checker.check_all()?)
     }
 }

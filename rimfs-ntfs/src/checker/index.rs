@@ -3,7 +3,7 @@
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::format;
-use rimio::RimIO;
+use rimio::RimRead;
 use zerocopy::FromBytes;
 
 use crate::constant::NTFS_INDX_SIGNATURE;
@@ -13,7 +13,7 @@ use crate::meta::NtfsMeta;
 use crate::types::NtfsAttributeType;
 
 /// Validates structural index integrity ($INDEX_ROOT, $INDEX_ALLOCATION, $BITMAP, child VCNs) of a directory.
-pub fn check_dir_index_with_resolver<IO: RimIO + ?Sized>(
+pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
     meta: &NtfsMeta,
     resolver: &mut crate::resolver::NtfsResolver<IO>,
     mft_num: u64,

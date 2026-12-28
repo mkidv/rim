@@ -3,7 +3,7 @@
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::format;
-use rimio::RimIO;
+use rimio::RimRead;
 use zerocopy::FromBytes;
 
 use super::NtfsChecker;
@@ -24,7 +24,7 @@ pub struct IndexFileNameCopy {
     pub file_name: FileNameAttribute,
 }
 
-impl<'a, IO: RimIO + ?Sized> NtfsChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> NtfsChecker<'a, IO> {
     pub(crate) fn check_windows_system_invariants(
         &mut self,
         rep: &mut VerifyReport,

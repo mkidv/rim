@@ -9,7 +9,7 @@ use zerocopy::FromBytes;
 use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::checker::{Finding, FsChecker, FsCheckerResult, VerifierOptionsLike, VerifyReport};
-use rimio::RimIO;
+use rimio::RimRead;
 
 /// Configuration options for ISO 9660 image verification.
 #[derive(Debug, Clone, Default)]
@@ -19,18 +19,18 @@ pub struct IsoCheckerOptions {
 impl VerifierOptionsLike for IsoCheckerOptions {}
 
 /// Validates ISO 9660 volume descriptors, Joliet/Rock Ridge structures, and El Torito boot catalogs.
-pub struct IsoChecker<'a, IO: RimIO + ?Sized> {
+pub struct IsoChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     _meta: &'a IsoMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> IsoChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> IsoChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a IsoMeta) -> Self {
         Self { io, _meta: meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for IsoChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for IsoChecker<'a, IO> {
     type Options = IsoCheckerOptions;
 
     fn check_boot(&mut self, opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {

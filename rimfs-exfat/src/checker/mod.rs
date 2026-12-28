@@ -45,18 +45,18 @@ impl VerifierOptionsLike for ExFatCheckerOptions {
     }
 }
 
-pub struct ExFatChecker<'a, IO: RimIO + ?Sized> {
+pub struct ExFatChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExFatMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExFatChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExFatChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExFatMeta) -> Self {
         Self { io, meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for ExFatChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for ExFatChecker<'a, IO> {
     type Options = ExFatCheckerOptions;
 
     fn check_boot(&mut self, _opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {
@@ -203,7 +203,7 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for ExFatChecker<'a, IO> {
 }
 
 /// Deep walk of FAT chains (detects loops, overflow, and invalid indices)
-fn check_fat_chains_deep<IO: RimIO + ?Sized>(io: &mut IO, meta: &ExFatMeta) -> FsCheckerResult {
+fn check_fat_chains_deep<IO: RimRead + ?Sized>(io: &mut IO, meta: &ExFatMeta) -> FsCheckerResult {
     let first_cluster = meta.first_data_unit();
     let last_cluster = meta.last_data_unit();
     let cluster_span = (last_cluster - first_cluster) as usize;
@@ -243,7 +243,7 @@ fn check_fat_chains_deep<IO: RimIO + ?Sized>(io: &mut IO, meta: &ExFatMeta) -> F
 
             mark_visited(&mut visited_bitmap, first_cluster, current);
 
-            let next = driver.read_entry(io, current)?;
+            let next = driver.read_entry_ro(io, current)?;
             chain_len += 1;
             if chain_len > meta.cluster_count as usize {
                 return Err(FsCheckerError::Invalid("Invalid FAT chain length"));
@@ -259,7 +259,7 @@ fn check_fat_chains_deep<IO: RimIO + ?Sized>(io: &mut IO, meta: &ExFatMeta) -> F
 }
 
 /// Strict Bitmap <-> FAT consistency
-fn check_bitmap_fat_consistency<IO: RimIO + ?Sized>(
+fn check_bitmap_fat_consistency<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
 ) -> FsCheckerResult {
@@ -326,7 +326,7 @@ fn boot_backup_lba512(main_lba512: u64, bps: usize) -> u64 {
 }
 
 /// Calculates and verifies the checksum of a boot region (11 data sectors + 1 checksum sector)
-fn check_boot_checksum<IO: RimIO + ?Sized>(
+fn check_boot_checksum<IO: RimRead + ?Sized>(
     io: &mut IO,
     lba512: u64,
     bps: usize,
@@ -381,7 +381,7 @@ fn check_boot_checksum<IO: RimIO + ?Sized>(
 }
 
 /// Compares sectors 0 (main vs backup) while neutralizing volatile fields
-fn compare_vbr_main_backup<IO: RimIO + ?Sized>(
+fn compare_vbr_main_backup<IO: RimRead + ?Sized>(
     io: &mut IO,
     bps: usize,
     rep: &mut VerifyReport,
@@ -476,7 +476,7 @@ fn check_bpb_geometry(
     Ok(())
 }
 
-fn sample_fat<IO: RimIO + ?Sized>(
+fn sample_fat<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     sample: u32,
@@ -506,7 +506,7 @@ fn sample_fat<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn scan_root_for_critical_with_meta<IO: RimIO + ?Sized>(
+fn scan_root_for_critical_with_meta<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     rep: &mut VerifyReport,
@@ -600,7 +600,7 @@ fn scan_root_for_critical_with_meta<IO: RimIO + ?Sized>(
     Ok(out)
 }
 
-fn verify_upcase_checksum_over_file<IO: RimIO + ?Sized>(
+fn verify_upcase_checksum_over_file<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     first_cluster: u32,
@@ -654,7 +654,7 @@ fn verify_upcase_checksum_over_file<IO: RimIO + ?Sized>(
         }
 
         // Follow FAT chain
-        let next = driver.read_entry(io, cur)?;
+        let next = driver.read_entry_ro(io, cur)?;
         if next == EXFAT_EOC {
             // Chain too short compared to declared length
             return Err(FsCheckerError::Invalid("Up-Case chain shorter than length"));
@@ -681,7 +681,7 @@ fn verify_upcase_checksum_over_file<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn bitmap_covers_critical<IO: RimIO + ?Sized>(
+fn bitmap_covers_critical<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     crit: &RootCritical,
@@ -715,7 +715,7 @@ fn bitmap_covers_critical<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn bitmap_has_cluster_meta<IO: RimIO + ?Sized>(
+fn bitmap_has_cluster_meta<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     bfc: u32,
@@ -740,7 +740,7 @@ fn bitmap_has_cluster_meta<IO: RimIO + ?Sized>(
         let mut driver = FatDriver::new(meta);
         let mut followed_chain = true;
         for _ in 0..cluster_offset_in_bitmap {
-            let next = driver.read_entry(io, target_cluster)?;
+            let next = driver.read_entry_ro(io, target_cluster)?;
             if (EXFAT_FIRST_CLUSTER..EXFAT_EOC).contains(&next) {
                 target_cluster = next;
             } else {

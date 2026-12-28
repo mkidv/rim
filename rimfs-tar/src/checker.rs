@@ -6,25 +6,25 @@ use crate::meta::TarMeta;
 use crate::resolver::TarResolver;
 use rimfs_core::checker::{FsChecker, FsCheckerResult, VerifierOptionsLike, VerifyReport};
 use rimfs_core::errors::{FsCheckerError, FsResolverError};
-use rimio::RimIO;
+use rimio::RimRead;
 
 #[derive(Debug, Clone, Default)]
 pub struct TarCheckerOptions;
 impl VerifierOptionsLike for TarCheckerOptions {}
 
 /// Validates TAR archive consistency, checksums, and block alignments.
-pub struct TarChecker<'a, IO: RimIO + ?Sized> {
+pub struct TarChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     _meta: &'a TarMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> TarChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> TarChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a TarMeta) -> Self {
         Self { io, _meta: meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for TarChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for TarChecker<'a, IO> {
     type Options = TarCheckerOptions;
 
     fn check_content(

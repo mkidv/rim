@@ -12,13 +12,13 @@ use zerocopy::FromBytes;
 use super::{Finding, FsCheckerResult, VerifyReport};
 pub use crate::core::checker::stats::WalkerStats;
 
-pub struct ExtWalker<'a, IO: RimIO + ?Sized> {
+pub struct ExtWalker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExtMeta,
     pub used_inodes_bitmap: Vec<u8>,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExtWalker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExtWalker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExtMeta) -> Self {
         let inode_bits = meta.inode_count.div_ceil(8) as usize;
         let _block_bits = meta.block_count.div_ceil(8) as usize;

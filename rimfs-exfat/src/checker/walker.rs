@@ -15,13 +15,13 @@ pub use crate::core::checker::stats::WalkerStats;
 
 use super::{Finding, FsCheckerResult, VerifyReport};
 
-pub struct ExFatWalker<'a, IO: RimIO + ?Sized> {
+pub struct ExFatWalker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExFatMeta,
     pub reachable_bitmap: Vec<u8>,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExFatWalker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExFatWalker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExFatMeta) -> Self {
         let bit_size = meta.cluster_count.div_ceil(8) as usize;
         Self {

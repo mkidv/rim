@@ -141,9 +141,10 @@ impl FsDriver for NtfsFsDriver {
         ))
     }
 
-    fn check(&self, _io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        Err(FsVfsError::Unsupported(
-            "NTFS read-only checker via RimRead not yet implemented",
-        ))
+    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
+        use crate::core::checker::FsChecker;
+        let meta = NtfsMeta::from_io(io)?;
+        let mut checker = crate::checker::NtfsChecker::new(io, &meta);
+        Ok(checker.check_all()?)
     }
 }

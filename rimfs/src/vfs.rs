@@ -85,6 +85,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "FAT32");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 2. ExFAT
@@ -106,6 +111,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "ExFAT");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 3. EXT4
@@ -127,6 +137,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "EXT4");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 4. NTFS
@@ -148,6 +163,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "NTFS");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 5. ISO 9660
@@ -169,6 +189,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "ISO9660");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 6. ZIP
@@ -190,6 +215,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "ZIP");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
 
         // 7. TAR
@@ -211,6 +241,11 @@ mod tests {
                 .unwrap();
             assert_eq!(vfs.identifier(), "TAR");
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
+            assert!(
+                !reg.check(&mut SliceRimIO::new(&buf), None)
+                    .unwrap()
+                    .has_error()
+            );
         }
     }
 

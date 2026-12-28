@@ -13,7 +13,7 @@ use crate::mft;
 use crate::types::NtfsBootSector;
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::format;
-use rimio::RimIO;
+use rimio::RimRead;
 use rimio::RimReadStructExt;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
@@ -44,12 +44,12 @@ impl VerifierOptionsLike for NtfsCheckerOptions {
 }
 
 /// NTFS filesystem checker
-pub struct NtfsChecker<'a, IO: RimIO + ?Sized> {
+pub struct NtfsChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a NtfsMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> NtfsChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> NtfsChecker<'a, IO> {
     /// Create a new NTFS checker
     pub fn new(io: &'a mut IO, meta: &'a NtfsMeta) -> Self {
         Self { io, meta }
@@ -73,7 +73,7 @@ pub mod system;
 #[cfg(test)]
 mod tests;
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for NtfsChecker<'a, IO> {
     type Options = NtfsCheckerOptions;
 
     fn check_boot(&mut self, _opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {

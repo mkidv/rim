@@ -151,9 +151,11 @@ impl FsDriver for IsoFsDriver {
         ))
     }
 
-    fn check(&self, _io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        Err(FsVfsError::Unsupported(
-            "ISO 9660 read-only checker via RimRead not yet implemented",
-        ))
+    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
+        use crate::core::checker::FsChecker;
+        let len = io.total_size().unwrap_or(0);
+        let meta = IsoMeta::new(len, None)?;
+        let mut checker = crate::checker::IsoChecker::new(io, &meta);
+        Ok(checker.check_all()?)
     }
 }

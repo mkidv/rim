@@ -277,6 +277,11 @@ impl DiskSession {
     }
 
     #[inline]
+    pub fn sandbox_dirty_pages(&self) -> usize {
+        self.sandbox_pages.borrow().len()
+    }
+
+    #[inline]
     pub fn file_size(&self) -> u64 {
         self.file_size
     }

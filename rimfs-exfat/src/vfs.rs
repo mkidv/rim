@@ -182,9 +182,10 @@ impl FsDriver for ExFatFsDriver {
         ))
     }
 
-    fn check(&self, _io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
-        Err(FsVfsError::Unsupported(
-            "exFAT read-only checker via RimRead not yet implemented",
-        ))
+    fn check(&self, io: &mut dyn RimRead, _hint: Option<&str>) -> FsVfsResult<VerifyReport> {
+        use crate::core::checker::FsChecker;
+        let meta = ExFatMeta::from_io(io)?;
+        let mut checker = crate::checker::ExFatChecker::new(io, &meta);
+        Ok(checker.check_all()?)
     }
 }

@@ -13,7 +13,7 @@ use crate::{constant::*, meta::ExtMeta, types::GroupLayout};
 mod walker;
 
 use crate::types::{ExtDirEntryHeader, ExtExtentHeader, ExtInodeHeader, ExtSuperblock};
-use rimio::{RimIO, RimReadStructExt};
+use rimio::{RimRead, RimReadStructExt};
 use zerocopy::FromBytes;
 
 #[derive(Clone, Debug)]
@@ -52,18 +52,18 @@ impl VerifierOptionsLike for ExtCheckerOptions {
     }
 }
 
-pub struct ExtChecker<'a, IO: RimIO + ?Sized> {
+pub struct ExtChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExtMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExtChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExtChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExtMeta) -> Self {
         Self { io, meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for ExtChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for ExtChecker<'a, IO> {
     type Options = ExtCheckerOptions;
 
     fn check_boot(&mut self, opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {
@@ -234,7 +234,7 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for ExtChecker<'a, IO> {
     }
 }
 
-fn check_superblock<IO: RimIO + ?Sized>(
+fn check_superblock<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     _group: u32,
@@ -364,7 +364,7 @@ fn check_superblock<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn check_superblock_backup<IO: RimIO + ?Sized>(
+fn check_superblock_backup<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     group: u32,
@@ -392,7 +392,7 @@ fn check_superblock_backup<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn check_bgdt<IO: RimIO + ?Sized>(
+fn check_bgdt<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     rep: &mut VerifyReport,
@@ -453,7 +453,7 @@ fn check_bgdt<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn check_root_inode<IO: RimIO + ?Sized>(
+fn check_root_inode<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     rep: &mut VerifyReport,
@@ -575,7 +575,7 @@ fn check_root_inode<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-fn check_block_bitmap<IO: RimIO + ?Sized>(
+fn check_block_bitmap<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     group: u32,
@@ -675,7 +675,7 @@ fn check_block_bitmap<IO: RimIO + ?Sized>(
     Ok(Some((calculated_free, declared_free)))
 }
 
-fn check_inode_bitmap<IO: RimIO + ?Sized>(
+fn check_inode_bitmap<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     group: u32,
