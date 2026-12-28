@@ -5,6 +5,7 @@
 mod cli;
 mod commands;
 pub mod copy;
+pub mod session;
 pub mod ui;
 
 use clap::Parser;
@@ -69,6 +70,18 @@ fn main() -> anyhow::Result<()> {
                 verbose,
                 quiet,
             )?;
+        }
+        Commands::Ls { target, long } => {
+            commands::vfs_cmds::run_ls(&target, long)?;
+        }
+        Commands::Tree { target, max_depth } => {
+            commands::vfs_cmds::run_tree(&target, max_depth)?;
+        }
+        Commands::Cat { target } => {
+            commands::vfs_cmds::run_cat(&target)?;
+        }
+        Commands::Stat { target } => {
+            commands::vfs_cmds::run_stat(&target)?;
         }
     }
 

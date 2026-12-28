@@ -133,4 +133,36 @@ pub enum Commands {
         #[arg(short, long)]
         quiet: bool,
     },
+
+    /// List entries inside a disk image partition or host directory
+    Ls {
+        /// Target endpoint: `<image>:[partition]:<path>` or host path
+        target: String,
+
+        /// Long listing format (type, size, modified date)
+        #[arg(short, long)]
+        long: bool,
+    },
+
+    /// Display a recursive directory tree inside a disk image partition or host directory
+    Tree {
+        /// Target endpoint: `<image>:[partition]:<path>` or host path
+        target: String,
+
+        /// Maximum display depth of the directory tree
+        #[arg(short = 'L', long)]
+        max_depth: Option<usize>,
+    },
+
+    /// Stream a file from a disk image partition to stdout
+    Cat {
+        /// Target file endpoint: `<image>:[partition]:<file>`
+        target: String,
+    },
+
+    /// Display detailed metadata for an entry inside a disk image partition
+    Stat {
+        /// Target endpoint: `<image>:[partition]:<path>`
+        target: String,
+    },
 }
