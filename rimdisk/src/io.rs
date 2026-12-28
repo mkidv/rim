@@ -84,20 +84,20 @@ impl RimIO for OwnedMemRimIO {
     }
 }
 
-/// Strictly read-only bounded slice over a `&'a mut dyn RimRead`.
-pub(crate) struct BoundedRimRead<'a> {
-    inner: &'a mut dyn RimRead,
+/// Strictly read-only bounded slice over any [`RimRead`] (owned or borrowed).
+pub(crate) struct BoundedRimRead<R> {
+    inner: R,
     offset: u64,
     len: u64,
 }
 
-impl<'a> BoundedRimRead<'a> {
-    pub(crate) fn new(inner: &'a mut dyn RimRead, offset: u64, len: u64) -> Self {
+impl<R: RimRead> BoundedRimRead<R> {
+    pub(crate) fn new(inner: R, offset: u64, len: u64) -> Self {
         Self { inner, offset, len }
     }
 }
 
-impl RimRead for BoundedRimRead<'_> {
+impl<R: RimRead> RimRead for BoundedRimRead<R> {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
         let end = offset
             .checked_add(buf.len() as u64)

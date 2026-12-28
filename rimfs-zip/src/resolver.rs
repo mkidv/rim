@@ -67,6 +67,41 @@ impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
         Ok(resolver)
     }
 
+    /// Re-attaches a previously parsed central directory index without re-reading the archive.
+    pub(crate) fn from_index(
+        io: &'a mut IO,
+        meta: &'a ZipMeta,
+        index: PathIndex<ZipEntry>,
+    ) -> Self {
+        Self {
+            io,
+            _meta: meta,
+            index,
+            status: Ok(()),
+            payload_budget: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Extracts the parsed central directory index for reuse across VFS calls.
+    pub(crate) fn into_index(self) -> PathIndex<ZipEntry> {
+        self.index
+    }
+
+    /// Returns attributes and declared byte size directly from the cached central directory index.
+    pub(crate) fn stat_cached(
+        &mut self,
+        path: &str,
+    ) -> FsResolverResult<(FileAttributes, Option<u64>)> {
+        self.status?;
+        let attr = self.read_attributes(path)?;
+        if attr.is_dir() {
+            return Ok((attr, None));
+        }
+        let clean = normalize_fs_path(path);
+        let size = self.index.get(clean).map(|e| e.uncompressed_size);
+        Ok((attr, size))
+    }
+
     /// Locates and parses the End of Central Directory (EOCD) and Central Directory table.
     fn load_central_directory(&mut self) -> FsResolverResult<()> {
         let total_len = self.io.total_size().unwrap_or(0);
@@ -437,7 +472,12 @@ pub(crate) enum ZipStreamSpec {
         crc32: u32,
     },
     #[cfg(feature = "deflate")]
-    Buffered(Vec<u8>),
+    Deflate {
+        data_offset: u64,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        crc32: u32,
+    },
 }
 
 impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
@@ -475,8 +515,19 @@ impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
 
         #[cfg(feature = "deflate")]
         if entry.compression_method == METHOD_DEFLATE {
-            let bytes = self.read_file(path)?;
-            return Ok(ZipStreamSpec::Buffered(bytes));
+            if entry.uncompressed_size == 0 {
+                let bytes = inflate_payload(self.io, data_offset, comp_size, 0)?;
+                if !bytes.is_empty() || entry.crc32 != 0 {
+                    return Err(FsResolverError::Invalid("CRC32 checksum mismatch"));
+                }
+                return Ok(ZipStreamSpec::Empty);
+            }
+            return Ok(ZipStreamSpec::Deflate {
+                data_offset,
+                compressed_size: comp_size,
+                uncompressed_size: entry.uncompressed_size,
+                crc32: entry.crc32,
+            });
         }
 
         Err(FsResolverError::Unsupported)
@@ -542,6 +593,223 @@ impl<'a, IO: RimRead + ?Sized> RimRead for Crc32StoredReader<'a, IO> {
 
     fn total_size(&mut self) -> RimIOResult<u64> {
         Ok(self.size)
+    }
+}
+
+/// Streaming Deflate reader using a bounded 32 KiB sliding ring buffer and
+/// 8 KiB compressed input buffer (~50 KiB constant RAM regardless of payload size).
+///
+/// Validates CRC32, exact uncompressed length, and exact compressed stream termination
+/// on the fly during sequential reads. Backward seeks transparently restart the stream.
+#[cfg(feature = "deflate")]
+pub(crate) struct DeflateStreamingReader<'a, IO: RimRead + ?Sized> {
+    io: &'a mut IO,
+    data_offset: u64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    expected_crc32: u32,
+    state: Box<miniz_oxide::inflate::core::DecompressorOxide>,
+    ring: Box<[u8; miniz_oxide::inflate::core::TINFL_LZ_DICT_SIZE]>,
+    input: [u8; 8192],
+    loaded: u64,
+    in_start: usize,
+    in_end: usize,
+    ring_write_pos: usize,
+    ring_read_pos: usize,
+    ring_avail: usize,
+    uncompressed_pos: u64,
+    produced_total: u64,
+    hasher: crc32fast::Hasher,
+    done: bool,
+}
+
+#[cfg(feature = "deflate")]
+impl<'a, IO: RimRead + ?Sized> DeflateStreamingReader<'a, IO> {
+    pub(crate) fn new(
+        io: &'a mut IO,
+        data_offset: u64,
+        compressed_size: u64,
+        uncompressed_size: u64,
+        expected_crc32: u32,
+    ) -> Self {
+        use miniz_oxide::inflate::core::{DecompressorOxide, TINFL_LZ_DICT_SIZE};
+        Self {
+            io,
+            data_offset,
+            compressed_size,
+            uncompressed_size,
+            expected_crc32,
+            state: Box::new(DecompressorOxide::new()),
+            ring: Box::new([0u8; TINFL_LZ_DICT_SIZE]),
+            input: [0u8; 8192],
+            loaded: 0,
+            in_start: 0,
+            in_end: 0,
+            ring_write_pos: 0,
+            ring_read_pos: 0,
+            ring_avail: 0,
+            uncompressed_pos: 0,
+            produced_total: 0,
+            hasher: crc32fast::Hasher::new(),
+            done: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self.state = miniz_oxide::inflate::core::DecompressorOxide::new();
+        self.loaded = 0;
+        self.in_start = 0;
+        self.in_end = 0;
+        self.ring_write_pos = 0;
+        self.ring_read_pos = 0;
+        self.ring_avail = 0;
+        self.uncompressed_pos = 0;
+        self.produced_total = 0;
+        self.hasher = crc32fast::Hasher::new();
+        self.done = false;
+    }
+
+    /// Pumps the decompressor until either `self.ring_avail > 0` or `self.done == true`.
+    fn pump(&mut self) -> RimIOResult {
+        use miniz_oxide::inflate::{
+            TINFLStatus,
+            core::{TINFL_LZ_DICT_SIZE, decompress, inflate_flags::TINFL_FLAG_HAS_MORE_INPUT},
+        };
+
+        while self.ring_avail == 0 && !self.done {
+            if self.in_start == self.in_end && self.loaded < self.compressed_size {
+                let to_read =
+                    (self.compressed_size - self.loaded).min(self.input.len() as u64) as usize;
+                self.io
+                    .read_at(self.data_offset + self.loaded, &mut self.input[..to_read])?;
+                self.loaded += to_read as u64;
+                self.in_start = 0;
+                self.in_end = to_read;
+            }
+
+            let flags = if self.loaded < self.compressed_size {
+                TINFL_FLAG_HAS_MORE_INPUT
+            } else {
+                0
+            };
+
+            let write_pos = self.ring_write_pos;
+            let (status, consumed, produced) = decompress(
+                &mut self.state,
+                &self.input[self.in_start..self.in_end],
+                &mut self.ring[..],
+                write_pos,
+                flags,
+            );
+            self.in_start += consumed;
+
+            if produced > 0 {
+                self.hasher
+                    .update(&self.ring[write_pos..write_pos + produced]);
+                self.produced_total = self
+                    .produced_total
+                    .checked_add(produced as u64)
+                    .ok_or(RimIOError::Invalid("Deflate stream exceeds declared size"))?;
+                if self.produced_total > self.uncompressed_size {
+                    return Err(RimIOError::Invalid("Deflate stream exceeds declared size"));
+                }
+                self.ring_read_pos = write_pos;
+                self.ring_avail = produced;
+                self.ring_write_pos = (write_pos + produced) & (TINFL_LZ_DICT_SIZE - 1);
+            }
+
+            match status {
+                TINFLStatus::Done => {
+                    if self.produced_total != self.uncompressed_size
+                        || self.in_start != self.in_end
+                        || self.loaded != self.compressed_size
+                    {
+                        return Err(RimIOError::Invalid(
+                            "Deflate stream or declared size is invalid",
+                        ));
+                    }
+                    if self.hasher.clone().finalize() != self.expected_crc32 {
+                        return Err(RimIOError::Invalid("CRC32 checksum mismatch"));
+                    }
+                    self.done = true;
+                }
+                TINFLStatus::HasMoreOutput => {}
+                TINFLStatus::NeedsMoreInput => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(RimIOError::Invalid(
+                            "Deflate stream is truncated or invalid",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(RimIOError::Invalid(
+                        "Deflate stream or declared size is invalid",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "deflate")]
+impl<'a, IO: RimRead + ?Sized> RimRead for DeflateStreamingReader<'a, IO> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(RimIOError::OutOfBounds)?;
+        if end > self.uncompressed_size {
+            return Err(RimIOError::OutOfBounds);
+        }
+        if buf.is_empty() {
+            return Ok(());
+        }
+
+        if offset < self.uncompressed_pos {
+            self.reset();
+        }
+
+        // Skip forward to `offset` if needed
+        while self.uncompressed_pos < offset {
+            if self.ring_avail == 0 {
+                self.pump()?;
+                if self.ring_avail == 0 {
+                    return Err(RimIOError::Invalid("Unexpected end of Deflate stream"));
+                }
+            }
+            let skip = ((offset - self.uncompressed_pos) as usize).min(self.ring_avail);
+            self.ring_read_pos += skip;
+            self.ring_avail -= skip;
+            self.uncompressed_pos += skip as u64;
+        }
+
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            if self.ring_avail == 0 {
+                self.pump()?;
+                if self.ring_avail == 0 {
+                    return Err(RimIOError::Invalid("Unexpected end of Deflate stream"));
+                }
+            }
+            let take = (buf.len() - filled).min(self.ring_avail);
+            buf[filled..filled + take]
+                .copy_from_slice(&self.ring[self.ring_read_pos..self.ring_read_pos + take]);
+            self.ring_read_pos += take;
+            self.ring_avail -= take;
+            self.uncompressed_pos += take as u64;
+            filled += take;
+        }
+
+        // If we just reached the final byte of the stream, finalize & verify CRC32 now.
+        if self.uncompressed_pos == self.uncompressed_size && !self.done {
+            self.pump()?;
+        }
+
+        Ok(())
+    }
+
+    fn total_size(&mut self) -> RimIOResult<u64> {
+        Ok(self.uncompressed_size)
     }
 }
 
@@ -634,5 +902,98 @@ mod streaming_tests {
             }
             assert!(inflate_payload(&mut io, 0, size - 1, data.len()).is_err());
         }
+    }
+
+    #[test]
+    fn deflate_streaming_reader_streams_bounded_and_verifies_crc32() {
+        let mut seed = 0x1234_5678u32;
+        let data: Vec<u8> = (0..512 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec(&data, 6);
+        let expected_crc = crc32fast::hash(&data);
+
+        // 1. Reading only the first 16 bytes must NOT read the whole compressed stream.
+        struct CountingRead<'a> {
+            buf: &'a [u8],
+            bytes_read: u64,
+        }
+        impl RimRead for CountingRead<'_> {
+            fn read_at(&mut self, offset: u64, out: &mut [u8]) -> RimIOResult {
+                let start = offset as usize;
+                let end = start + out.len();
+                out.copy_from_slice(&self.buf[start..end]);
+                self.bytes_read += out.len() as u64;
+                Ok(())
+            }
+            fn total_size(&mut self) -> RimIOResult<u64> {
+                Ok(self.buf.len() as u64)
+            }
+        }
+
+        let mut counting = CountingRead {
+            buf: &compressed,
+            bytes_read: 0,
+        };
+        {
+            let mut reader = DeflateStreamingReader::new(
+                &mut counting,
+                0,
+                compressed.len() as u64,
+                data.len() as u64,
+                expected_crc,
+            );
+            let mut head = [0u8; 16];
+            reader.read_at(0, &mut head).unwrap();
+            assert_eq!(&head, &data[..16]);
+        }
+        assert!(
+            counting.bytes_read <= 32 * 1024,
+            "expected bounded streaming read, but read {} bytes out of {}",
+            counting.bytes_read,
+            compressed.len()
+        );
+
+        // 2. Full sequential chunked read matches byte-for-byte + backward seek works.
+        let mut slice_io = rimio::SliceRimIO::new(&compressed);
+        let mut reader = DeflateStreamingReader::new(
+            &mut slice_io,
+            0,
+            compressed.len() as u64,
+            data.len() as u64,
+            expected_crc,
+        );
+        let mut out = vec![0u8; data.len()];
+        let mut off = 0usize;
+        while off < out.len() {
+            let chunk = (out.len() - off).min(13_337);
+            reader
+                .read_at(off as u64, &mut out[off..off + chunk])
+                .unwrap();
+            off += chunk;
+        }
+        assert_eq!(out, data);
+
+        // Backward seek transparently restarts stream
+        let mut mid = [0u8; 64];
+        reader.read_at(100_000, &mut mid).unwrap();
+        assert_eq!(&mid, &data[100_000..100_064]);
+
+        // 3. Corrupted CRC32 is rejected at EOF
+        let mut slice_io_bad = rimio::SliceRimIO::new(&compressed);
+        let mut bad_reader = DeflateStreamingReader::new(
+            &mut slice_io_bad,
+            0,
+            compressed.len() as u64,
+            data.len() as u64,
+            expected_crc ^ 0xFFFF_FFFF,
+        );
+        let mut dump = vec![0u8; data.len()];
+        assert!(bad_reader.read_at(0, &mut dump).is_err());
     }
 }

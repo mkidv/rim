@@ -12,28 +12,33 @@ use rimio::{RimIO, RimIOError, RimRead};
 
 use crate::checker::ZipChecker;
 use crate::core::checker::VerifyReport;
-use crate::core::errors::FsError;
+use crate::core::errors::{FsError, FsResolverResult};
 use crate::core::injector::FsTreeInjector;
-use crate::core::resolver::FsTreeResolver;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
+use crate::core::resolver::{FsTreeResolver, PathIndex};
 use crate::core::vfs::{
     AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, MutationState, ProbeMatch,
     VfsCapabilities, VfsMutationGuard, VfsStat,
 };
 use crate::injector::ZipInjector;
 use crate::meta::ZipMeta;
+#[cfg(feature = "deflate")]
+use crate::resolver::DeflateStreamingReader;
 use crate::resolver::{Crc32StoredReader, ZipResolver, ZipStreamSpec};
+use crate::types::ZipEntry;
 
 /// Unified generic ZIP archive VFS structure.
 ///
-/// - `ZipVfs::open(io)` / `ZipVfs::new(io, meta)`: read-only archive navigation (`can_read = true`).
+/// - `ZipVfs::open(io)` / `ZipVfs::new(io, meta)`: read-only archive navigation (`can_read = true`),
+///   lazily caching the parsed Central Directory index across calls.
 /// - `ZipVfs::new_mut(io, meta)`: sequential batch creation (`can_write = true, can_batch = true`).
 pub struct ZipVfs<IO> {
     io: IO,
     meta: ZipMeta,
     create_mode: bool,
     guard: VfsMutationGuard,
+    cached_index: Option<PathIndex<ZipEntry>>,
 }
 
 impl<IO> ZipVfs<IO> {
@@ -43,6 +48,7 @@ impl<IO> ZipVfs<IO> {
             meta,
             create_mode: false,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
@@ -52,6 +58,7 @@ impl<IO> ZipVfs<IO> {
             meta,
             create_mode: true,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
@@ -70,6 +77,19 @@ impl<IO: RimRead> ZipVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
         let meta = ZipMeta::from_io(&mut io)?;
         Ok(Self::new(io, meta))
+    }
+
+    fn with_resolver<T>(
+        &mut self,
+        f: impl FnOnce(&mut ZipResolver<'_, IO>) -> FsResolverResult<T>,
+    ) -> FsVfsResult<T> {
+        let mut resolver = match self.cached_index.take() {
+            Some(idx) => ZipResolver::from_index(&mut self.io, &self.meta, idx),
+            None => ZipResolver::try_new(&mut self.io, &self.meta)?,
+        };
+        let res = f(&mut resolver);
+        self.cached_index = Some(resolver.into_index());
+        Ok(res?)
     }
 }
 
@@ -99,17 +119,13 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
-        let attr = resolver.read_attributes(path)?;
+        let (attr, size) = self.with_resolver(|r| r.stat_cached(path))?;
         if attr.is_dir() {
             Ok(VfsStat::new_dir(attr))
         } else if attr.is_symlink() {
-            let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
-            Ok(VfsStat::new_symlink(target_len, attr))
+            Ok(VfsStat::new_symlink(size, attr))
         } else {
-            let mut f = resolver.open_file(path)?;
-            let size = f.total_size().map_err(FsVfsError::IO)?;
-            Ok(VfsStat::new_file(size, attr))
+            Ok(VfsStat::new_file(size.unwrap_or(0), attr))
         }
     }
 
@@ -117,18 +133,14 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
-        Ok(resolver.read_dir(path)?)
+        self.with_resolver(|r| r.read_dir(path))
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let spec = {
-            let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
-            resolver.file_stream_spec(path)?
-        };
+        let spec = self.with_resolver(|r| r.file_stream_spec(path))?;
         match spec {
             ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
             ZipStreamSpec::Stored {
@@ -142,7 +154,18 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
                 crc32,
             ))),
             #[cfg(feature = "deflate")]
-            ZipStreamSpec::Buffered(bytes) => Ok(Box::new(rimio::prelude::VecRimIO::new(bytes))),
+            ZipStreamSpec::Deflate {
+                data_offset,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+            } => Ok(Box::new(DeflateStreamingReader::new(
+                &mut self.io,
+                data_offset,
+                compressed_size,
+                uncompressed_size,
+                crc32,
+            ))),
         }
     }
 
@@ -150,8 +173,7 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
-        Ok(resolver.read_link(path)?)
+        self.with_resolver(|r| r.read_link(path))
     }
 }
 

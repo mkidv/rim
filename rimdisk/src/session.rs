@@ -22,6 +22,8 @@ use std::{
     vec::Vec,
 };
 
+use core::ops::{Deref, DerefMut};
+
 use rimfs::core::checker::VerifyReport;
 use rimfs::core::resolver::attr::FileAttributes;
 use rimfs::core::vfs::{FsRegistry, FsVfs, FsVfsMut, VfsDirEntry, VfsStat};
@@ -98,6 +100,40 @@ fn auto_scan_disk(io: &mut dyn RimRead) -> Option<DiskInfo> {
         }
     }
     None
+}
+
+/// Persistent mutable VFS handle opened on a [`DiskSession`] partition.
+///
+/// Keeps the container and filesystem state (including archive indexes and allocator caches)
+/// alive across multiple operations, and automatically propagates [`FsVfsMut::is_poisoned`]
+/// back to the parent [`DiskSession`] on drop.
+pub struct MountedVfsMut<'a> {
+    vfs: Box<dyn FsVfsMut + 'a>,
+    session_poisoned: &'a mut bool,
+}
+
+impl<'a> Deref for MountedVfsMut<'a> {
+    type Target = dyn FsVfsMut + 'a;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.vfs.as_ref()
+    }
+}
+
+impl<'a> DerefMut for MountedVfsMut<'a> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.vfs.as_mut()
+    }
+}
+
+impl Drop for MountedVfsMut<'_> {
+    fn drop(&mut self) {
+        if self.vfs.is_poisoned() {
+            *self.session_poisoned = true;
+        }
+    }
 }
 
 /// Portable disk image session encapsulating container format, partition table,
@@ -569,11 +605,12 @@ impl DiskSession {
         Ok(out)
     }
 
-    /// Runs a closure with a read-only [`FsVfs`] opened on the selected partition.
-    pub fn with_vfs_read<T, F>(&mut self, partition: Option<usize>, f: F) -> DiskResult<T>
-    where
-        F: FnOnce(&mut dyn FsVfs) -> DiskResult<T>,
-    {
+    /// Opens a persistent read-only [`FsVfs`] handle on the selected partition.
+    ///
+    /// Prefer this over repeated [`DiskSession::stat`] / [`DiskSession::read_dir_entries`]
+    /// calls when performing many operations on the same partition (especially archives like
+    /// ZIP, TAR, or ISO 9660 whose index is built once at open time).
+    pub fn open_vfs_read(&mut self, partition: Option<usize>) -> DiskResult<Box<dyn FsVfs + '_>> {
         self.ensure_not_poisoned()?;
         let (offset, len) = self.resolve_partition_bounds(partition)?;
         let hint = if self.scan.is_none() {
@@ -582,20 +619,69 @@ impl DiskSession {
             None
         };
 
-        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-        let mut vfs = if self.mode == SessionMode::Sandbox {
+        let img_io = open_image_read_io(self.backend.as_read_mut())?;
+        if self.mode == SessionMode::Sandbox {
             let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
-                &mut img_io,
+                img_io,
                 self.logical_len,
                 &mut self.sandbox_pages,
             )
             .with_max_bytes(self.sandbox_max_bytes);
             let bounded = BoundedRimIO::new(overlay, offset, len);
-            self.registry.open_read(Box::new(bounded), hint)?
+            Ok(self.registry.open_read(Box::new(bounded), hint)?)
         } else {
-            let bounded = BoundedRimRead::new(&mut img_io, offset, len);
-            self.registry.open_read(Box::new(bounded), hint)?
+            let bounded = BoundedRimRead::new(img_io, offset, len);
+            Ok(self.registry.open_read(Box::new(bounded), hint)?)
+        }
+    }
+
+    /// Opens a persistent mutable [`MountedVfsMut`] handle on the selected partition.
+    ///
+    /// Keeps the underlying container, filesystem metadata, and sandbox overlay alive across
+    /// multiple mutations and automatically propagates [`FsVfsMut::is_poisoned`] back to this
+    /// session when the handle is dropped.
+    pub fn open_vfs_mut(&mut self, partition: Option<usize>) -> DiskResult<MountedVfsMut<'_>> {
+        self.ensure_not_poisoned()?;
+        let (offset, len) = self.resolve_partition_bounds(partition)?;
+        let hint = if self.scan.is_none() {
+            self.hint.as_deref()
+        } else {
+            None
         };
+
+        let vfs = match self.mode {
+            SessionMode::ReadOnly => return Err(DiskError::ReadOnly),
+            SessionMode::ReadWrite => {
+                let rw = self.backend.as_io_mut().ok_or(DiskError::ReadOnly)?;
+                let img_io = open_image_io(rw)?;
+                let bounded = BoundedRimIO::new(img_io, offset, len);
+                self.registry.open_mut(Box::new(bounded), hint)?
+            }
+            SessionMode::Sandbox => {
+                let img_io = open_image_read_io(self.backend.as_read_mut())?;
+                let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                    img_io,
+                    self.logical_len,
+                    &mut self.sandbox_pages,
+                )
+                .with_max_bytes(self.sandbox_max_bytes);
+                let bounded = BoundedRimIO::new(overlay, offset, len);
+                self.registry.open_mut(Box::new(bounded), hint)?
+            }
+        };
+
+        Ok(MountedVfsMut {
+            vfs,
+            session_poisoned: &mut self.poisoned,
+        })
+    }
+
+    /// Runs a closure with a read-only [`FsVfs`] opened on the selected partition.
+    pub fn with_vfs_read<T, F>(&mut self, partition: Option<usize>, f: F) -> DiskResult<T>
+    where
+        F: FnOnce(&mut dyn FsVfs) -> DiskResult<T>,
+    {
+        let mut vfs = self.open_vfs_read(partition)?;
         f(vfs.as_mut())
     }
 
@@ -607,44 +693,8 @@ impl DiskSession {
     where
         F: FnOnce(&mut dyn FsVfsMut) -> DiskResult<T>,
     {
-        self.ensure_not_poisoned()?;
-        let (offset, len) = self.resolve_partition_bounds(partition)?;
-        let hint = if self.scan.is_none() {
-            self.hint.as_deref()
-        } else {
-            None
-        };
-
-        match self.mode {
-            SessionMode::ReadOnly => Err(DiskError::ReadOnly),
-            SessionMode::ReadWrite => {
-                let rw = self.backend.as_io_mut().ok_or(DiskError::ReadOnly)?;
-                let mut img_io = open_image_io(rw)?;
-                let bounded = BoundedRimIO::new(&mut img_io, offset, len);
-                let mut vfs = self.registry.open_mut(Box::new(bounded), hint)?;
-                let res = f(vfs.as_mut());
-                if vfs.is_poisoned() {
-                    self.poisoned = true;
-                }
-                res
-            }
-            SessionMode::Sandbox => {
-                let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-                let overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
-                    &mut img_io,
-                    self.logical_len,
-                    &mut self.sandbox_pages,
-                )
-                .with_max_bytes(self.sandbox_max_bytes);
-                let bounded = BoundedRimIO::new(overlay, offset, len);
-                let mut vfs = self.registry.open_mut(Box::new(bounded), hint)?;
-                let res = f(vfs.as_mut());
-                if vfs.is_poisoned() {
-                    self.poisoned = true;
-                }
-                res
-            }
-        }
+        let mut vfs = self.open_vfs_mut(partition)?;
+        f(&mut *vfs)
     }
 
     /// Runs a strictly read-only integrity check via [`FsRegistry::check`].

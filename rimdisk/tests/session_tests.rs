@@ -341,3 +341,44 @@ fn disk_session_auto_detects_4096_byte_gpt_sector_size() {
         256 * 4096
     );
 }
+
+#[test]
+fn disk_session_open_vfs_handles_reuse_session_and_propagate_mutations() {
+    let bytes = make_fat32_bytes(33 * 1024 * 1024, "MOUNT");
+    let mut session = DiskSession::from_vec(bytes, SessionMode::Sandbox, None).unwrap();
+
+    // Persistent mutable handle performs multiple operations without re-opening container/VFS
+    {
+        let mut vfs = session.open_vfs_mut(None).unwrap();
+        vfs.create_dir("/multi", &FileAttributes::new_dir())
+            .unwrap();
+        let mut r1 = rimio::SliceRimIO::new(b"first");
+        vfs.write_file(
+            "/multi/a.txt",
+            &mut r1,
+            5,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+        let mut r2 = rimio::SliceRimIO::new(b"second");
+        vfs.write_file(
+            "/multi/b.txt",
+            &mut r2,
+            6,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+        vfs.sync().unwrap();
+    }
+
+    // Persistent read handle queries all entries in one mounted session
+    {
+        let mut vfs = session.open_vfs_read(None).unwrap();
+        let entries = vfs.read_dir_entries("/multi").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(vfs.read_file("/multi/a.txt").unwrap(), b"first");
+        assert_eq!(vfs.read_file("/multi/b.txt").unwrap(), b"second");
+    }
+}
