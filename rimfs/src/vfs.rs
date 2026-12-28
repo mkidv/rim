@@ -369,4 +369,153 @@ mod tests {
             assert_eq!(vfs.read_file("/hello.txt").unwrap(), b"rim vfs registry");
         }
     }
+
+    #[test]
+    fn open_file_streams_without_buffering_whole_payload_across_engines() {
+        use core::cell::Cell;
+        use rimio::{RimIOError, RimIOResult, RimRead};
+
+        struct CountingSliceRead<'a> {
+            inner: SliceRimIO<'a>,
+            bytes_read: &'a Cell<u64>,
+        }
+        impl RimRead for CountingSliceRead<'_> {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+                self.inner.read_at(offset, buf)?;
+                self.bytes_read
+                    .set(self.bytes_read.get().saturating_add(buf.len() as u64));
+                Ok(())
+            }
+            fn total_size(&mut self) -> RimIOResult<u64> {
+                self.inner
+                    .total_size()
+                    .map_err(|_| RimIOError::Other("size"))
+            }
+        }
+
+        const PAYLOAD_LEN: usize = 2 * 1024 * 1024;
+        let payload = vec![0x5Au8; PAYLOAD_LEN];
+        let big_tree = || FsNode::Container {
+            children: vec![FsNode::new_file("big.bin", payload.clone())],
+            attr: FileAttributes::new_dir(),
+        };
+        let reg = default_registry();
+
+        let assert_streams = |label: &str, disk: &[u8]| {
+            let counter = Cell::new(0u64);
+            let reader_io = CountingSliceRead {
+                inner: SliceRimIO::new(disk),
+                bytes_read: &counter,
+            };
+            let mut vfs = reg.open_read(Box::new(reader_io), None).unwrap();
+            counter.set(0);
+            let mut file = vfs.open_file("/big.bin").unwrap();
+            assert_eq!(file.total_size().unwrap(), PAYLOAD_LEN as u64);
+            let mut head = [0u8; 16];
+            file.read_at(0, &mut head).unwrap();
+            assert_eq!(head, [0x5Au8; 16]);
+            assert!(
+                counter.get() < 512 * 1024,
+                "{label} open_file buffered payload in RAM (read {} bytes for 16-byte slice of {} byte file)",
+                counter.get(),
+                PAYLOAD_LEN
+            );
+        };
+
+        // EXT4
+        {
+            let meta = crate::ext::ExtMeta::new(16 * 1024 * 1024, Some("STREAM")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            {
+                let mut io = MemRimIO::new(&mut buf);
+                crate::ext::ExtFormatter::new(&mut io, &meta)
+                    .format(false)
+                    .unwrap();
+            }
+            crate::ext::ExtVfs::open_mut(MemRimIO::new(&mut buf))
+                .unwrap()
+                .import_node(&mut big_tree(), "/")
+                .unwrap();
+            assert_streams("EXT4", &buf);
+        }
+
+        // NTFS
+        {
+            let meta = crate::ntfs::NtfsMeta::new(16 * 1024 * 1024, Some("STREAM")).unwrap();
+            let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+            {
+                let mut io = MemRimIO::new(&mut buf);
+                crate::ntfs::NtfsFormatter::new(&mut io, &meta)
+                    .format(false)
+                    .unwrap();
+            }
+            crate::ntfs::NtfsVfs::open_mut(MemRimIO::new(&mut buf))
+                .unwrap()
+                .import_node(&mut big_tree(), "/")
+                .unwrap();
+            assert_streams("NTFS", &buf);
+        }
+
+        // TAR
+        {
+            let meta = crate::tar::TarMeta::new(3 * 1024 * 1024, None).unwrap();
+            let mut buf = vec![0u8; 3 * 1024 * 1024];
+            crate::tar::TarVfs::new_mut(MemRimIO::new(&mut buf), meta)
+                .import_node(&mut big_tree(), "/")
+                .unwrap();
+            assert_streams("TAR", &buf);
+        }
+
+        // ISO9660
+        {
+            let meta = crate::iso::IsoMeta::new(4 * 1024 * 1024, Some("STREAM")).unwrap();
+            let mut buf = vec![0u8; 4 * 1024 * 1024];
+            crate::iso::IsoVfs::new_mut(MemRimIO::new(&mut buf), meta)
+                .import_node(&mut big_tree(), "/")
+                .unwrap();
+            assert_streams("ISO9660", &buf);
+        }
+
+        // ZIP (Store) — tight buffer like a real .zip file so EOCD sits at the end
+        {
+            let zip_cap = (PAYLOAD_LEN + 4096) as u64;
+            let meta = crate::zip::ZipMeta::new(zip_cap, None).unwrap();
+            let mut buf = vec![0u8; zip_cap as usize];
+            crate::zip::ZipVfs::new_mut(MemRimIO::new(&mut buf), meta)
+                .import_node(&mut big_tree(), "/")
+                .unwrap();
+            assert_streams("ZIP-Store", &buf);
+        }
+    }
+
+    #[test]
+    fn fat_batch_mode_rejects_unsafe_in_place_overwrite() {
+        let meta = crate::fat::FatMeta::new_fat32(33 * 1024 * 1024, Some("FBATCH")).unwrap();
+        let mut buf = vec![0u8; meta.volume_size_bytes as usize];
+        {
+            let mut io = MemRimIO::new(&mut buf);
+            crate::fat::FatFormatter::new(&mut io, &meta)
+                .format(false)
+                .unwrap();
+        }
+        let mut vfs = crate::fat::FatVfs::open_mut(MemRimIO::new(&mut buf)).unwrap();
+        let mut initial = SliceRimIO::new(b"v1");
+        vfs.write_file(
+            "/a.txt",
+            &mut initial,
+            2,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+
+        vfs.begin_batch().unwrap();
+        let mut v2 = SliceRimIO::new(b"v2");
+        let err = vfs
+            .write_file("/a.txt", &mut v2, 2, &FileAttributes::new_file(), true)
+            .unwrap_err();
+        assert!(matches!(err, crate::core::vfs::FsVfsError::Unsupported(_)));
+        vfs.commit_batch().unwrap();
+        assert_eq!(vfs.read_file("/a.txt").unwrap(), b"v1");
+    }
 }

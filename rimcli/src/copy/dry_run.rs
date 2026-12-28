@@ -80,7 +80,7 @@ impl FsVfs for DryRunVfs {
             can_replace: true,
             can_batch: false,
             case_sensitive: cfg!(unix) && !cfg!(target_os = "macos"),
-            supports_symlinks: false,
+            supports_symlinks: true,
         }
     }
 
@@ -164,6 +164,20 @@ impl FsVfsMut for DryRunVfs {
         self.guard.ensure_not_poisoned()?;
         let _ = self.resolve_confined_path(from)?;
         let _ = self.resolve_confined_path(to)?;
+        Ok(())
+    }
+
+    fn write_symlink(
+        &mut self,
+        path: &str,
+        _target: &str,
+        _attr: &FileAttributes,
+    ) -> FsVfsResult<()> {
+        self.guard.ensure_not_poisoned()?;
+        let target_path = self.resolve_confined_path(path)?;
+        if std::fs::symlink_metadata(&target_path).is_ok() {
+            return Err(FsVfsError::AlreadyExists);
+        }
         Ok(())
     }
 

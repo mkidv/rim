@@ -126,15 +126,15 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        let bytes = {
+        let (phys_offset, size) = {
             let mut resolver = IsoResolver::try_new(&mut self.io, &self.meta)?;
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
-                return Err(FsVfsError::IsADirectory);
-            }
-            resolver.read_file(path)?
+            resolver.file_extent(path)?
         };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+        Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
+            &mut self.io,
+            phys_offset,
+            size,
+        )))
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {

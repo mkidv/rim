@@ -1684,8 +1684,54 @@ fn test_std_vfs_confinement_redteam() {
             .is_err()
     );
 
-    // 3. Rejects empty entry
+    // 3. Rejects Windows colon / NTFS Alternate Data Streams (ADS)
+    assert!(
+        vfs.write_file("file.txt:evil_stream", &mut payload, 4, &attr, false)
+            .is_err()
+    );
+    assert!(
+        vfs.write_file("C:drive_escape.txt", &mut payload, 4, &attr, false)
+            .is_err()
+    );
+
+    // 4. Rejects empty entry
     assert!(vfs.write_file("", &mut payload, 4, &attr, false).is_err());
+}
+
+#[test]
+fn test_copy_vfs_preserves_symlinks_between_ext4_volumes() {
+    let mut link_tree = FsNode::new_container(vec![
+        FsNode::new_file("real.txt", b"real target".to_vec()),
+        FsNode::Symlink {
+            name: "link.lnk".to_string(),
+            target: "real.txt".to_string(),
+            attr: FileAttributes::new_symlink(),
+        },
+    ]);
+
+    let mut src_bytes = build_empty_fs(FsKind::Ext);
+    {
+        let mut src_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut src_bytes)).unwrap();
+        src_vfs.import_node(&mut link_tree, "/").unwrap();
+    }
+
+    let mut dst_bytes = build_empty_fs(FsKind::Ext);
+    {
+        let mut src_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
+        let mut dst_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut dst_bytes)).unwrap();
+        let report = copy_vfs(
+            &mut src_vfs,
+            &mut dst_vfs,
+            "/*",
+            "/",
+            &CopyOptions::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.symlinks_created, 1);
+        assert_eq!(dst_vfs.read_link("/link.lnk").unwrap(), "real.txt");
+    }
 }
 
 #[test]

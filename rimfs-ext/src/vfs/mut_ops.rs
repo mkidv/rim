@@ -794,6 +794,91 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         Ok(())
     }
 
+    fn write_symlink(
+        &mut self,
+        path: &str,
+        target: &str,
+        attr: &FileAttributes,
+    ) -> FsVfsResult<()> {
+        self.ensure_writable()?;
+        let norm_path = normalize_vfs_path(path)?;
+        let (parent_path, name) = split_ext_parent_and_name(&norm_path)?;
+
+        let (parent_is_dir, parent_ino, _) = {
+            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
+            resolver.resolve_entry_info(&parent_path)?
+        };
+        if !parent_is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+
+        let (parent_inode_buf, parent_blocks, mut parent_records) =
+            self.read_dir_state(parent_ino)?;
+        if parent_records.iter().any(|(_, _, n)| n == &name) {
+            return Err(FsVfsError::AlreadyExists);
+        }
+
+        let meta_copy = self.meta.clone();
+        let mut allocator = ExtAllocator::new(&meta_copy);
+        let used_dirs = allocator.load_existing(&mut self.io, &meta_copy)?;
+
+        let mut sym_attr = attr.clone();
+        sym_attr.kind = crate::core::traits::NodeKind::Symlink;
+        let target_bytes = target.as_bytes();
+        let target_len = target_bytes.len();
+
+        let blocks_needed = if target_len < 60 {
+            0
+        } else {
+            (target_len as u64).div_ceil(self.meta.block_size as u64)
+        };
+        let handle = allocator
+            .allocate(&mut self.io, blocks_needed)
+            .map_err(FsVfsError::from)?;
+        let sym_ino = handle.inode;
+        self.batch_dirty = true;
+
+        let res = (|| -> FsVfsResult<()> {
+            let inode_obj = if target_len < 60 {
+                ExtInode::new_fast_symlink(&sym_attr, target)
+            } else {
+                let mut src_io = rimio::SliceRimIO::new(target_bytes);
+                write_stream_to_run_list(
+                    &mut self.io,
+                    &self.meta,
+                    &mut src_io,
+                    &handle.blocks,
+                    target_len as u64,
+                )?;
+                self.build_inode_for_blocks(
+                    &mut allocator,
+                    &handle.blocks,
+                    target_len as u64,
+                    1,
+                    &sym_attr,
+                )?
+            };
+            utils::write_inode(&mut self.io, &self.meta, sym_ino, &inode_obj.to_bytes())?;
+
+            parent_records.push((sym_ino, EXT_FT_SYMLINK, name));
+            self.write_dir_state(
+                parent_ino,
+                parent_inode_buf,
+                parent_blocks,
+                &parent_records,
+                0,
+                &mut allocator,
+            )?;
+            self.flush_ext_metadata(&allocator, &used_dirs)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            self.guard.poison();
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> FsVfsResult<()> {
         self.ensure_writable()?;
         if self.guard.is_batch_active() {

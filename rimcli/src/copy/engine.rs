@@ -354,7 +354,45 @@ fn copy_single_entry(
     }
 
     if attr.is_symlink() {
-        let target = src.read_link(src_path).unwrap_or_default();
+        let target = src.read_link(src_path).map_err(|e| CopyError::Vfs {
+            path: src_path.to_string(),
+            source: e,
+        })?;
+        if dst.capabilities().supports_symlinks {
+            match dst.write_symlink(dst_path, &target, &eff_attr) {
+                Ok(()) => {
+                    report.symlinks_created += 1;
+                    if let Some(p) = progress.as_deref_mut() {
+                        p(CopyEvent::CreatedSymlink {
+                            path: src_path,
+                            target: &target,
+                        });
+                    }
+                    return Ok(());
+                }
+                Err(FsVfsError::AlreadyExists) => match options.overwrite_policy {
+                    OverwritePolicy::Skip => {
+                        report.files_skipped += 1;
+                        return Ok(());
+                    }
+                    OverwritePolicy::Error | OverwritePolicy::Replace => {
+                        return Err(CopyError::DestinationExists {
+                            path: dst_path.to_string(),
+                        });
+                    }
+                },
+                Err(FsVfsError::Unsupported(_)) => {
+                    // Fall through to unsupported_policy handling below
+                }
+                Err(e) => {
+                    return Err(CopyError::Vfs {
+                        path: dst_path.to_string(),
+                        source: e,
+                    });
+                }
+            }
+        }
+
         let msg = format!(
             "Symlink copy at '{src_path}' is not supported by destination VFS '{}'",
             dst.identifier()

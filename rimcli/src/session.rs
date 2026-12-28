@@ -9,7 +9,7 @@
 //! Designed to be shared across CLI commands, `rim shell` (REPL),
 //! TUI (`ratatui`), and future GUI frontends.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -228,6 +228,7 @@ pub struct DiskSession {
     registry: FsRegistry,
     hint: Option<String>,
     sandbox_pages: RefCell<BTreeMap<u64, Box<[u8]>>>,
+    poisoned: Cell<bool>,
 }
 
 impl DiskSession {
@@ -263,7 +264,23 @@ impl DiskSession {
             registry: rimfs::default_registry(),
             hint,
             sandbox_pages: RefCell::new(BTreeMap::new()),
+            poisoned: Cell::new(false),
         })
+    }
+
+    /// Returns `true` if a previous write mutation poisoned the active volume state.
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned.get()
+    }
+
+    fn ensure_not_poisoned(&self) -> anyhow::Result<()> {
+        if self.poisoned.get() {
+            anyhow::bail!(
+                "DiskSession is poisoned after a failed write mutation; reopen the image to inspect or recover"
+            );
+        }
+        Ok(())
     }
 
     #[inline]
@@ -451,6 +468,7 @@ impl DiskSession {
     where
         F: FnOnce(&mut dyn FsVfs) -> anyhow::Result<T>,
     {
+        self.ensure_not_poisoned()?;
         let (offset, len) = self.resolve_partition_bounds(partition)?;
         let file = File::open(&self.path)
             .with_context(|| format!("Failed to open '{}'", self.path.display()))?;
@@ -485,6 +503,7 @@ impl DiskSession {
     where
         F: FnOnce(&mut dyn FsVfsMut) -> anyhow::Result<T>,
     {
+        self.ensure_not_poisoned()?;
         let (offset, len) = self.resolve_partition_bounds(partition)?;
         let hint = if self.scan.is_none() {
             self.hint.as_deref()
@@ -512,7 +531,11 @@ impl DiskSession {
                     .registry
                     .open_mut(Box::new(bounded), hint)
                     .map_err(|e| anyhow::anyhow!("Failed to open writable filesystem: {e}"))?;
-                f(vfs.as_mut())
+                let res = f(vfs.as_mut());
+                if vfs.is_poisoned() {
+                    self.poisoned.set(true);
+                }
+                res
             }
             SessionMode::Sandbox => {
                 let file = File::open(&self.path)
@@ -526,13 +549,18 @@ impl DiskSession {
                     .registry
                     .open_mut(Box::new(sandbox_io), hint)
                     .map_err(|e| anyhow::anyhow!("Failed to open sandbox filesystem: {e}"))?;
-                f(vfs.as_mut())
+                let res = f(vfs.as_mut());
+                if vfs.is_poisoned() {
+                    self.poisoned.set(true);
+                }
+                res
             }
         }
     }
 
     /// Runs a strictly read-only integrity check via [`FsRegistry::check`].
     pub fn check_partition(&self, partition: Option<usize>) -> anyhow::Result<VerifyReport> {
+        self.ensure_not_poisoned()?;
         let (offset, len) = self.resolve_partition_bounds(partition)?;
         let file = File::open(&self.path)?;
         let mut ro_io = ReadOnlyFileRimIO::from_file(file)?;

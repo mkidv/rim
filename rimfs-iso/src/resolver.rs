@@ -447,6 +447,23 @@ impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
 
         Ok(())
     }
+
+    pub(crate) fn file_extent(&mut self, path: &str) -> FsResolverResult<(u64, u64)> {
+        self.status?;
+        let clean = normalize_fs_path(path);
+        let entry = self
+            .index
+            .get(clean)
+            .cloned()
+            .ok_or(FsResolverError::NotFound)?;
+
+        if entry.is_dir {
+            return Err(FsResolverError::Invalid("Not a file"));
+        }
+
+        let phys_offset = checked_iso_offset(entry.lba)?;
+        Ok((phys_offset, entry.size))
+    }
 }
 
 impl<'a, IO: RimRead + ?Sized> FsTreeResolver for IsoResolver<'a, IO> {

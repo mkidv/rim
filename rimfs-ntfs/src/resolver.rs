@@ -599,20 +599,17 @@ impl<'a, IO: RimRead + ?Sized> WalkerDataSource for NtfsResolver<'a, IO> {
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
-    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
-        let (found, mft_num, _) = self.resolve_path_internal(path)?;
-        crate::ensure!(found, FsResolverError::NotFound);
+pub(crate) enum NtfsStreamSpec {
+    Empty,
+    Resident(Vec<u8>),
+    NonResident {
+        extents: Vec<rimio::extent::IoExtent>,
+        total_size: u64,
+    },
+}
 
-        self.load_directory_entries(mft_num)?;
-        let entries = self.dir_cache.get(&mft_num).unwrap();
-        Ok(entries.iter().map(|(name, _, _, _)| name.clone()).collect())
-    }
-
-    fn open_file<'c>(
-        &'c mut self,
-        path: &str,
-    ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
+impl<'a, IO: RimRead + ?Sized> NtfsResolver<'a, IO> {
+    pub(crate) fn file_stream_spec(&mut self, path: &str) -> FsResolverResult<NtfsStreamSpec> {
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         crate::ensure!(found, FsResolverError::NotFound);
 
@@ -623,7 +620,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
         crate::ensure!(!header.is_dir(), FsResolverError::Invalid("Not a file"));
 
         let Some(attr) = self.find_attribute(&record, NtfsAttributeType::Data)? else {
-            return Ok(alloc::boxed::Box::new(rimio::SliceRimIO::new(&[])));
+            return Ok(NtfsStreamSpec::Empty);
         };
 
         if attr.header.flags
@@ -637,9 +634,7 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
             .map_err(|_| FsResolverError::Invalid("Malformed attribute"))?;
 
         match view {
-            AttrView::Resident { value, .. } => {
-                Ok(alloc::boxed::Box::new(rimio::VecRimIO::new(value.to_vec())))
-            }
+            AttrView::Resident { value, .. } => Ok(NtfsStreamSpec::Resident(value.to_vec())),
             AttrView::NonResident {
                 runlist,
                 data_size,
@@ -695,12 +690,42 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
                 if logical_offset != data_size {
                     return Err(FsResolverError::Invalid("Incomplete file allocation"));
                 }
-                Ok(alloc::boxed::Box::new(rimio::extent::ExtentRimRead::new(
-                    &mut *self.io,
+                Ok(NtfsStreamSpec::NonResident {
                     extents,
-                    data_size,
-                )))
+                    total_size: data_size,
+                })
             }
+        }
+    }
+}
+
+impl<'a, IO: RimRead + ?Sized> FsTreeResolver for NtfsResolver<'a, IO> {
+    fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
+        let (found, mft_num, _) = self.resolve_path_internal(path)?;
+        crate::ensure!(found, FsResolverError::NotFound);
+
+        self.load_directory_entries(mft_num)?;
+        let entries = self.dir_cache.get(&mft_num).unwrap();
+        Ok(entries.iter().map(|(name, _, _, _)| name.clone()).collect())
+    }
+
+    fn open_file<'c>(
+        &'c mut self,
+        path: &str,
+    ) -> FsResolverResult<alloc::boxed::Box<dyn rimio::RimRead + 'c>> {
+        match self.file_stream_spec(path)? {
+            NtfsStreamSpec::Empty => Ok(alloc::boxed::Box::new(rimio::SliceRimIO::new(&[]))),
+            NtfsStreamSpec::Resident(bytes) => {
+                Ok(alloc::boxed::Box::new(rimio::VecRimIO::new(bytes)))
+            }
+            NtfsStreamSpec::NonResident {
+                extents,
+                total_size,
+            } => Ok(alloc::boxed::Box::new(rimio::extent::ExtentRimRead::new(
+                &mut *self.io,
+                extents,
+                total_size,
+            ))),
         }
     }
 

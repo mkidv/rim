@@ -125,15 +125,19 @@ impl<IO: RimRead> FsVfs for TarVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let bytes = {
+        let (data_offset, size) = {
             let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
+            let (entry, _) = resolver.resolve_entry(path)?;
+            if entry.is_dir() {
                 return Err(FsVfsError::IsADirectory);
             }
-            resolver.read_file(path)?
+            (entry.data_offset, entry.size)
         };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+        Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
+            &mut self.io,
+            data_offset,
+            size,
+        )))
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {

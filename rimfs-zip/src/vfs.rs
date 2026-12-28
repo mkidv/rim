@@ -124,15 +124,27 @@ impl<IO: RimRead> FsVfs for ZipVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ZIP create-only VFS cannot read"));
         }
-        let bytes = {
+        let spec = {
             let mut resolver = ZipResolver::try_new(&mut self.io, &self.meta)?;
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
-                return Err(FsVfsError::IsADirectory);
-            }
-            resolver.read_file(path)?
+            resolver.file_stream_spec(path)?
         };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+        match spec {
+            crate::resolver::ZipStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
+            crate::resolver::ZipStreamSpec::Stored {
+                data_offset,
+                size,
+                crc32,
+            } => Ok(Box::new(crate::resolver::Crc32StoredReader::new(
+                &mut self.io,
+                data_offset,
+                size,
+                crc32,
+            ))),
+            #[cfg(feature = "deflate")]
+            crate::resolver::ZipStreamSpec::Buffered(bytes) => {
+                Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+            }
+        }
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {

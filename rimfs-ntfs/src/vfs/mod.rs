@@ -139,15 +139,24 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         self.guard.ensure_not_poisoned()?;
-        let bytes = {
+        let spec = {
             let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
-                return Err(FsVfsError::IsADirectory);
-            }
-            resolver.read_file(path)?
+            resolver.file_stream_spec(path)?
         };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+        match spec {
+            crate::resolver::NtfsStreamSpec::Empty => Ok(Box::new(rimio::SliceRimIO::new(&[]))),
+            crate::resolver::NtfsStreamSpec::Resident(bytes) => {
+                Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+            }
+            crate::resolver::NtfsStreamSpec::NonResident {
+                extents,
+                total_size,
+            } => Ok(Box::new(rimio::extent::ExtentRimRead::new(
+                &mut self.io,
+                extents,
+                total_size,
+            ))),
+        }
     }
 }
 

@@ -429,7 +429,61 @@ impl<'a, IO: RimRead + ?Sized> FsTreeResolver for ZipResolver<'a, IO> {
 
 /// Single-pass zero-copy reader for Stored ZIP entries that validates CRC32 on the fly
 /// during sequential consumption without a redundant pre-read pass.
-struct Crc32StoredReader<'a, IO: RimRead + ?Sized> {
+pub(crate) enum ZipStreamSpec {
+    Empty,
+    Stored {
+        data_offset: u64,
+        size: u64,
+        crc32: u32,
+    },
+    #[cfg(feature = "deflate")]
+    Buffered(Vec<u8>),
+}
+
+impl<'a, IO: RimRead + ?Sized> ZipResolver<'a, IO> {
+    pub(crate) fn file_stream_spec(&mut self, path: &str) -> FsResolverResult<ZipStreamSpec> {
+        self.status?;
+        let clean = normalize_fs_path(path);
+        let entry = self
+            .index
+            .get(clean)
+            .cloned()
+            .ok_or(FsResolverError::NotFound)?;
+
+        if entry.is_directory() {
+            return Err(FsResolverError::Invalid("Not a file"));
+        }
+
+        let (data_offset, comp_size) = self.get_data_location(&entry)?;
+
+        if entry.compression_method == METHOD_STORE {
+            if comp_size != entry.uncompressed_size {
+                return Err(FsResolverError::Invalid("Stored size mismatch"));
+            }
+            if entry.uncompressed_size == 0 {
+                if entry.crc32 != 0 {
+                    return Err(FsResolverError::Invalid("CRC32 checksum mismatch"));
+                }
+                return Ok(ZipStreamSpec::Empty);
+            }
+            return Ok(ZipStreamSpec::Stored {
+                data_offset,
+                size: entry.uncompressed_size,
+                crc32: entry.crc32,
+            });
+        }
+
+        #[cfg(feature = "deflate")]
+        if entry.compression_method == METHOD_DEFLATE {
+            let bytes = self.read_file(path)?;
+            return Ok(ZipStreamSpec::Buffered(bytes));
+        }
+
+        Err(FsResolverError::Unsupported)
+    }
+}
+
+pub(crate) struct Crc32StoredReader<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     data_offset: u64,
     size: u64,
@@ -440,7 +494,7 @@ struct Crc32StoredReader<'a, IO: RimRead + ?Sized> {
 }
 
 impl<'a, IO: RimRead + ?Sized> Crc32StoredReader<'a, IO> {
-    fn new(io: &'a mut IO, data_offset: u64, size: u64, expected_crc32: u32) -> Self {
+    pub(crate) fn new(io: &'a mut IO, data_offset: u64, size: u64, expected_crc32: u32) -> Self {
         Self {
             io,
             data_offset,

@@ -148,15 +148,25 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         self.guard.ensure_not_poisoned()?;
-        let bytes = {
+        let (extents, total_size) = {
             let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
+            let (is_dir, inode, size) = resolver.resolve_entry_info(path)?;
+            if is_dir {
                 return Err(FsVfsError::IsADirectory);
             }
-            resolver.read_file(path)?
+            if size == 0 {
+                return Ok(Box::new(rimio::SliceRimIO::new(&[])));
+            }
+            let inode_buf = resolver.read_inode(inode)?;
+            let total_size = size as u64;
+            let extents = resolver.inode_extents(&inode_buf, total_size)?;
+            (extents, total_size)
         };
-        Ok(Box::new(rimio::prelude::VecRimIO::new(bytes)))
+        Ok(Box::new(rimio::extent::ExtentRimRead::new(
+            &mut self.io,
+            extents,
+            total_size,
+        )))
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {

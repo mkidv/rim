@@ -572,6 +572,11 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
         };
 
         if self.write.guard.is_batch_active() {
+            if overwrite {
+                return Err(FsVfsError::Unsupported(
+                    "In-place overwrite is not supported during batch mode on FAT; commit batch first or use interactive write_file",
+                ));
+            }
             self.ensure_batch_parent(&parent_path)?;
             let name_lower = name.to_ascii_lowercase();
             let already_present = self
@@ -582,21 +587,17 @@ impl<IO: RimIO> FsVfsMut for FatVfs<IO> {
                 .names
                 .contains(&name_lower);
 
-            let mut old_cluster_to_free = None;
             if already_present {
                 let parent_buf = &self.write.batch_stack.last().unwrap().buf;
-                if let Some((start, end, entry)) =
-                    find_entry_span_in_raw(&self.meta, parent_buf, &name)?
+                if let Some((_, _, entry)) = find_entry_span_in_raw(&self.meta, parent_buf, &name)?
                 {
                     if entry.is_dir() {
                         return Err(FsVfsError::IsADirectory);
                     }
-                    if !overwrite {
-                        return Err(FsVfsError::AlreadyExists);
-                    }
-                    old_cluster_to_free = Some((start, end, entry.first_cluster()));
+                    return Err(FsVfsError::AlreadyExists);
                 }
             }
+            let old_cluster_to_free: Option<(usize, usize, u32)> = None;
 
             // Allocate new clusters BEFORE modifying parent or freeing old chain
             let handle = if need_clusters > 0 {
