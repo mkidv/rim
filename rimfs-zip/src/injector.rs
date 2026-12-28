@@ -285,7 +285,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
                 let mut compressor = alloc::boxed::Box::new(CompressorOxide::default());
                 compressor.set_format_and_level(DataFormat::Raw, 6);
 
-                let in_cap = size.min(64 * 1024).max(1) as usize;
+                let in_cap = size.clamp(1, 64 * 1024) as usize;
                 let mut in_buf = alloc::vec![0u8; in_cap];
                 let mut out_buf = alloc::vec![0u8; 64 * 1024];
                 let mut src_off = 0u64;
