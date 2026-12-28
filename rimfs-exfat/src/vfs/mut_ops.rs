@@ -15,7 +15,6 @@ use std::{
     vec::Vec,
 };
 
-use super::read_ops::ExFatResolver;
 use super::{BatchDirContext, ExFatVfs, PendingDir};
 use crate::allocator::{ExFatAllocator, ExFatHandle, FsAllocator};
 use crate::constant::{EXFAT_ENTRY_NAME, EXFAT_ENTRY_PRIMARY, EXFAT_ENTRY_STREAM, EXFAT_EOD};
@@ -334,21 +333,15 @@ impl<IO: RimIO> ExFatVfs<IO> {
             while !self.write.batch_stack.is_empty() {
                 self.flush_top_batch_dir()?;
             }
-            let (is_dir, cluster, _) = {
-                let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-                resolver.resolve_entry_info(parent_path)?
-            };
+            let (is_dir, cluster, _) = self.resolve_entry_info(parent_path)?;
             if !is_dir {
                 return Err(FsVfsError::NotADirectory);
             }
-            let existing_names: BTreeSet<String> = {
-                let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-                resolver
-                    .read_dir(parent_path)?
-                    .into_iter()
-                    .map(|n| n.to_ascii_lowercase())
-                    .collect()
-            };
+            let existing_names: BTreeSet<String> = self
+                .read_dir_names(parent_path)?
+                .into_iter()
+                .map(|n| n.to_ascii_lowercase())
+                .collect();
             let (handle, buf) = self.read_dir_raw(cluster)?;
             self.write.batch_stack.push(BatchDirContext {
                 path: parent_path.to_string(),
@@ -409,22 +402,16 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         }
 
         // Interactive create_dir
-        let (parent_is_dir, parent_cluster, _) = {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_cluster, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
+        if self
+            .read_dir_names(&parent_path)?
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&name))
         {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            if resolver
-                .read_dir(&parent_path)?
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(&name))
-            {
-                return Err(FsVfsError::AlreadyExists);
-            }
+            return Err(FsVfsError::AlreadyExists);
         }
         let (mut parent_handle, mut parent_buf) = self.read_dir_raw(parent_cluster)?;
         let mut child_handle = self.allocate_clusters(1)?;
@@ -511,10 +498,7 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         }
 
         // Interactive write_file (supports safe overwrite/replace)
-        let (parent_is_dir, parent_cluster, _) = {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_cluster, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -588,10 +572,7 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         let norm_path = normalize_vfs_path(path)?;
         let (parent_path, name) = split_exfat_parent_and_name(&norm_path)?;
 
-        let (parent_is_dir, parent_cluster, _) = {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_cluster, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -602,14 +583,8 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
             return Err(FsVfsError::NotFound);
         };
 
-        if entry.is_dir() {
-            let children = {
-                let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-                resolver.read_dir(&norm_path)?
-            };
-            if !children.is_empty() {
-                return Err(FsVfsError::DirectoryNotEmpty);
-            }
+        if entry.is_dir() && !self.read_dir_names(&norm_path)?.is_empty() {
+            return Err(FsVfsError::DirectoryNotEmpty);
         }
 
         let res = (|| -> FsVfsResult<()> {
@@ -643,10 +618,7 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         let (from_parent, from_name) = split_exfat_parent_and_name(&from_norm)?;
         let (to_parent, to_name) = split_exfat_parent_and_name(&to_norm)?;
 
-        let (src_parent_is_dir, src_parent_cluster, _) = {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&from_parent)?
-        };
+        let (src_parent_is_dir, src_parent_cluster, _) = self.resolve_entry_info(&from_parent)?;
         if !src_parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -692,10 +664,7 @@ impl<IO: RimIO> FsVfsMut for ExFatVfs<IO> {
         }
 
         // Cross-directory rename (exFAT directories have no '.' / '..' entries)
-        let (dst_parent_is_dir, dst_parent_cluster, _) = {
-            let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&to_parent)?
-        };
+        let (dst_parent_is_dir, dst_parent_cluster, _) = self.resolve_entry_info(&to_parent)?;
         if !dst_parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }

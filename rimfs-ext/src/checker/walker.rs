@@ -191,18 +191,18 @@ impl<'a, IO: RimRead + ?Sized> ExtWalker<'a, IO> {
                 continue;
             }
 
-            // Use resolver to read entries
-            let mut resolver = crate::vfs::read_ops::ExtResolver::new(self.io, self.meta);
-            let entries = match resolver.read_dir_entries(dir_inode) {
-                Ok(e) => e,
-                Err(e) => {
-                    rep.push(Finding::warn(
-                        "WALK.DIR",
-                        format!("Failed to read dir {dir_inode}: {e:?}"),
-                    ));
-                    continue;
-                }
-            };
+            // Read directory entries
+            let entries =
+                match crate::vfs::read_ops::read_dir_entries(self.io, self.meta, dir_inode) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        rep.push(Finding::warn(
+                            "WALK.DIR",
+                            format!("Failed to read dir {dir_inode}: {e:?}"),
+                        ));
+                        continue;
+                    }
+                };
 
             // Validate entries
             for entry in entries {

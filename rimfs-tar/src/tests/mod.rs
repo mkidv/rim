@@ -2,7 +2,6 @@ pub mod conformance;
 pub mod spec_compliance;
 
 use super::*;
-use crate::vfs::read_ops::TarResolver;
 #[cfg(not(feature = "std"))]
 use alloc::format;
 use rimfs_core::checker::{FsChecker, VerifyReport};
@@ -45,7 +44,7 @@ fn checker_and_resolver_reject_incomplete_archives() {
         let mut report = VerifyReport::default();
         let result = TarChecker::new(&mut io, &meta).check_content(&TarCheckerOptions, &mut report);
         assert!(result.is_err() || report.has_error());
-        assert!(TarResolver::new(&mut io, &meta).resolve_entry("x").is_err());
+        assert!(TarVfs::new(&mut io, meta.clone()).stat("x").is_err());
     }
 }
 
@@ -69,10 +68,8 @@ fn checker_and_resolver_share_gnu_long_link_handling() {
         .check_content(&TarCheckerOptions, &mut report)
         .unwrap();
     assert_no_findings(&report);
-    let (entry, _) = TarResolver::new(&mut io, &meta)
-        .resolve_entry("link")
-        .unwrap();
-    assert_eq!(entry.link_name, target);
+    let target_read = TarVfs::new(&mut io, meta).read_link("link").unwrap();
+    assert_eq!(target_read, target);
 }
 
 // Direct creation on zeroed storage and read-only I/O are distinct from conformance.
@@ -142,18 +139,7 @@ fn test_tar_long_path_ustar_and_gnu() {
         .unwrap();
     injector.flush().unwrap();
 
-    let mut slice_io = SliceRimIO::new(&disk_buf);
-    let mut resolver = TarResolver::new(&mut slice_io, &meta);
-
-    let (entry1, _) = resolver.resolve_entry(&ustar_path).unwrap();
-    assert_eq!(entry1.name, ustar_path);
-    let start1 = entry1.data_offset as usize;
-    let end1 = start1 + entry1.size as usize;
-    assert_eq!(&disk_buf[start1..end1], b"ustar_content");
-
-    let (entry2, _) = resolver.resolve_entry(&gnu_path).unwrap();
-    assert_eq!(entry2.name, gnu_path);
-    let start2 = entry2.data_offset as usize;
-    let end2 = start2 + entry2.size as usize;
-    assert_eq!(&disk_buf[start2..end2], b"gnu_content");
+    let mut vfs = TarVfs::new(SliceRimIO::new(&disk_buf), meta);
+    assert_eq!(vfs.read_file(&ustar_path).unwrap(), b"ustar_content");
+    assert_eq!(vfs.read_file(&gnu_path).unwrap(), b"gnu_content");
 }

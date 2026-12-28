@@ -15,6 +15,8 @@ use rimio::{RimIO, RimIOError, RimRead, RimReadStructExt};
 use crate::checker::TarChecker;
 use crate::core::checker::VerifyReport;
 use crate::core::injector::FsTreeInjector;
+use crate::core::normalize_fs_path;
+use crate::core::resolver::PathIndex;
 use crate::core::resolver::attr::FileAttributes;
 use crate::core::resolver::node::{FsNode, FsNodeCounts};
 use crate::core::vfs::{
@@ -23,8 +25,7 @@ use crate::core::vfs::{
 };
 use crate::injector::TarInjector;
 use crate::meta::TarMeta;
-use crate::types::{TAR_BLOCK_SIZE, USTAR_MAGIC, UstarHeader, parse_octal};
-use read_ops::TarResolver;
+use crate::types::{TAR_BLOCK_SIZE, TarEntry, USTAR_MAGIC, UstarHeader, parse_octal};
 
 /// Unified generic TAR archive VFS structure.
 ///
@@ -35,6 +36,7 @@ pub struct TarVfs<IO> {
     meta: TarMeta,
     create_mode: bool,
     guard: VfsMutationGuard,
+    cached_index: Option<PathIndex<TarEntry<'static>>>,
 }
 
 impl<IO> TarVfs<IO> {
@@ -44,6 +46,7 @@ impl<IO> TarVfs<IO> {
             meta,
             create_mode: false,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
@@ -53,6 +56,7 @@ impl<IO> TarVfs<IO> {
             meta,
             create_mode: true,
             guard: VfsMutationGuard::new(),
+            cached_index: None,
         }
     }
 
@@ -72,6 +76,13 @@ impl<IO: RimRead> TarVfs<IO> {
         let len = io.total_size().unwrap_or(0);
         let meta = TarMeta::new(len, None)?;
         Ok(Self::new(io, meta))
+    }
+
+    fn ensure_index(&mut self) -> FsVfsResult<&PathIndex<TarEntry<'static>>> {
+        if self.cached_index.is_none() {
+            self.cached_index = Some(read_ops::load_index(&mut self.io)?);
+        }
+        Ok(self.cached_index.as_ref().unwrap())
     }
 }
 
@@ -101,26 +112,37 @@ impl<IO: RimRead> FsVfs for TarVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        let attr = resolver.read_attributes(path)?;
-        if attr.is_dir() {
-            Ok(VfsStat::new_dir(attr))
-        } else if attr.is_symlink() {
-            let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
-            Ok(VfsStat::new_symlink(target_len, attr))
-        } else {
-            let mut f = resolver.open_file(path)?;
-            let size = f.total_size().map_err(FsVfsError::IO)?;
-            Ok(VfsStat::new_file(size, attr))
+        let index = self.ensure_index()?;
+        let norm_path = normalize_fs_path(path);
+        let trimmed = norm_path.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
         }
+        if let Some(entry) = index.get(path) {
+            let attr = read_ops::entry_attributes(entry);
+            return if entry.is_dir() {
+                Ok(VfsStat::new_dir(attr))
+            } else if entry.is_symlink() {
+                Ok(VfsStat::new_symlink(
+                    Some(entry.link_name.len() as u64),
+                    attr,
+                ))
+            } else {
+                Ok(VfsStat::new_file(entry.size, attr))
+            };
+        }
+        if index.is_dir(trimmed) {
+            return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
+        }
+        Err(FsVfsError::NotFound)
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
+        let index = self.ensure_index()?;
+        Ok(read_ops::read_dir(index, path)?)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
@@ -128,8 +150,8 @@ impl<IO: RimRead> FsVfs for TarVfs<IO> {
             return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
         let (data_offset, size) = {
-            let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-            let (entry, _) = resolver.resolve_entry(path)?;
+            let index = self.ensure_index()?;
+            let entry = index.get(path).ok_or(FsVfsError::NotFound)?;
             if entry.is_dir() {
                 return Err(FsVfsError::IsADirectory);
             }
@@ -146,8 +168,8 @@ impl<IO: RimRead> FsVfs for TarVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("TAR create-only VFS cannot read"));
         }
-        let mut resolver = TarResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_link(path)?)
+        let index = self.ensure_index()?;
+        Ok(read_ops::read_link(index, path)?)
     }
 }
 

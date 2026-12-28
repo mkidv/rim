@@ -129,15 +129,17 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjectorBackend for ExtInjector<'a, IO> {
         let root_inode = EXT_ROOT_INODE;
         let block_size = self.meta.block_size as usize;
         let (mapping, root_size) = {
-            let mut resolver = crate::vfs::read_ops::ExtResolver::new(self.io, self.meta);
-            let inode = resolver.read_inode(root_inode)?;
+            let inode = crate::vfs::read_ops::read_inode(self.io, self.meta, root_inode)?;
             let (header, _) = crate::types::ExtInodeHeader::ref_from_prefix(&inode)
                 .map_err(|_| FsInjectorError::Invalid("Truncated root inode"))?;
             let size = header.i_size_lo.get() as u64 | ((header.i_size_high.get() as u64) << 32);
             if size == 0 || !size.is_multiple_of(block_size as u64) {
                 return Err(FsInjectorError::Invalid("Invalid root directory size"));
             }
-            (resolver.inode_extents(&inode, size)?, size)
+            (
+                crate::vfs::read_ops::inode_extents(self.io, self.meta, &inode, size)?,
+                size,
+            )
         };
         let mut root_blocks = RunList::new();
         let mut written_blocks = 0usize;

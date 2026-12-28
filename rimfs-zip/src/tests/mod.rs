@@ -3,7 +3,7 @@ mod reformat;
 pub mod spec_compliance;
 
 use super::*;
-use crate::vfs::read_ops::ZipResolver;
+use crate::vfs::ZipVfs;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::formatter::FsFormatter;
 use rimfs_core::injector::FsTreeInjector;
@@ -201,8 +201,8 @@ fn test_zip_fallible_try_new_and_deflate_symlink() {
     let mut empty_buf = [0u8; 100];
     let mut io = MemRimIO::new(&mut empty_buf);
 
-    // try_new should fail on empty or unformatted buffer
-    let res = ZipResolver::try_new(&mut io, &meta);
+    // open should fail on empty or unformatted buffer
+    let res = ZipVfs::open(&mut io);
     assert!(res.is_err());
 
     // Now test roundtrip of symlink with deflate compression
@@ -220,7 +220,7 @@ fn test_zip_fallible_try_new_and_deflate_symlink() {
     injector.inject_tree(&mut tree).unwrap();
     injector.flush().unwrap();
 
-    let mut resolver = ZipResolver::try_new(&mut io, &meta).unwrap();
-    let link_target = resolver.read_link("link_deflate").unwrap();
+    let mut vfs = ZipVfs::open(&mut io).unwrap();
+    let link_target = vfs.read_link("link_deflate").unwrap();
     assert_eq!(link_target, "target_file.txt");
 }

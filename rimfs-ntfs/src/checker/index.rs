@@ -11,16 +11,17 @@ use crate::core::bitmap::BitmapOps;
 use crate::core::checker::{Finding, FsCheckerResult, VerifyReport};
 use crate::meta::NtfsMeta;
 use crate::types::NtfsAttributeType;
+use crate::vfs::{NtfsVfs, read_ops};
 
 /// Validates structural index integrity ($INDEX_ROOT, $INDEX_ALLOCATION, $BITMAP, child VCNs) of a directory.
-pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
+pub fn check_dir_index_with_vfs<IO: RimRead>(
     meta: &NtfsMeta,
-    resolver: &mut crate::vfs::read_ops::NtfsResolver<IO>,
+    vfs: &mut NtfsVfs<IO>,
     mft_num: u64,
     dir_name: &str,
     rep: &mut VerifyReport,
 ) -> FsCheckerResult<()> {
-    let rec = match resolver.read_mft_record(mft_num) {
+    let rec = match vfs.read_mft_record(mft_num) {
         Ok(r) => r,
         Err(e) => {
             rep.push(Finding::err(
@@ -72,7 +73,7 @@ pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
         return Ok(());
     }
 
-    let root_content = match resolver.get_resident_attribute_content(root_attr) {
+    let root_content = match read_ops::get_resident_attribute_content(root_attr) {
         Ok(c) => c,
         Err(e) => {
             rep.push(Finding::err(
@@ -270,7 +271,7 @@ pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
             ));
         }
 
-        let alloc_content = match resolver.get_non_resident_attribute_content(alloc_attr) {
+        let alloc_content = match vfs.get_non_resident_attribute_content(alloc_attr) {
             Ok(c) => c,
             Err(e) => {
                 rep.push(Finding::err(
@@ -287,13 +288,11 @@ pub fn check_dir_index_with_resolver<IO: RimRead + ?Sized>(
         let bitmap_bytes = match view.find_named(NtfsAttributeType::Bitmap, Some("$I30")) {
             Ok(Some(bm_attr)) => {
                 if bm_attr.is_resident() {
-                    resolver
-                        .get_resident_attribute_content(bm_attr)
+                    read_ops::get_resident_attribute_content(bm_attr)
                         .unwrap_or(&[])
                         .to_vec()
                 } else {
-                    resolver
-                        .get_non_resident_attribute_content(bm_attr)
+                    vfs.get_non_resident_attribute_content(bm_attr)
                         .unwrap_or_default()
                 }
             }

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-//! exFAT directory and stream extension resolver.
+//! exFAT directory entry scanning helpers used by `ExFatVfs`.
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{vec, vec::Vec};
 
 use rimio::prelude::*;
 
@@ -12,142 +12,6 @@ pub use crate::core::resolver::*;
 
 use crate::core::FsCursorError;
 use crate::{constant::*, meta::*, types::*};
-
-pub struct ExFatResolver<'a, IO: RimRead + ?Sized> {
-    io: &'a mut IO,
-    meta: &'a ExFatMeta,
-    upcase: Option<crate::upcase::UpcaseHandle>,
-    dir_streams: Vec<(u32, bool, u64)>,
-    status: FsResolverResult<()>,
-}
-
-impl<'a, IO: RimRead + ?Sized> ExFatResolver<'a, IO> {
-    pub fn new(io: &'a mut IO, meta: &'a ExFatMeta) -> Self {
-        let upcase = crate::upcase::UpcaseHandle::from_io(io, meta);
-        let status = upcase.as_ref().map(|_| ()).map_err(|e| *e);
-        let upcase = upcase.ok();
-        Self {
-            io,
-            meta,
-            upcase,
-            dir_streams: Vec::new(),
-            status,
-        }
-    }
-
-    /// Internal helper to get the entry details
-    pub fn resolve_entry(&mut self, path: &str) -> FsResolverResult<ExFatEntries> {
-        self.status?;
-        let entry = crate::core::resolver::walker::walk_path(self, path)?.ok_or(
-            FsResolverError::Invalid("Cannot resolve file entry for root"),
-        )?;
-        Ok(entry)
-    }
-
-    pub fn resolve_entry_info(&mut self, path: &str) -> FsResolverResult<(bool, u32, usize)> {
-        self.status?;
-        if path.is_empty() || path == "/" {
-            return Ok((true, self.meta.root_unit(), 0));
-        }
-
-        let entry = self.resolve_entry(path)?;
-        Ok((entry.is_dir(), entry.first_cluster(), entry.size()))
-    }
-
-    pub(crate) fn read_dir_entries_raw(
-        &mut self,
-        path: &str,
-    ) -> FsResolverResult<Vec<ExFatEntries>> {
-        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
-        crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
-
-        let (is_contiguous, data_len) = self
-            .dir_streams
-            .iter()
-            .find(|(c, _, _)| *c == cluster)
-            .map(|(_, contig, len)| (*contig, *len))
-            .unwrap_or((false, 0));
-
-        read_dir_entries(self.io, self.meta, cluster, is_contiguous, data_len)
-    }
-}
-
-use crate::core::resolver::walker::WalkerDataSource;
-
-impl<'a, IO: RimRead + ?Sized> WalkerDataSource for ExFatResolver<'a, IO> {
-    type Entry = ExFatEntries;
-    type NodeId = u32;
-
-    fn root_node(&self) -> Self::NodeId {
-        self.meta.root_unit()
-    }
-
-    fn find_entry(
-        &mut self,
-        dir_cluster: Self::NodeId,
-        name: &str,
-    ) -> FsResolverResult<Option<Self::Entry>> {
-        let (is_contiguous, data_len) = self
-            .dir_streams
-            .iter()
-            .find(|(c, _, _)| *c == dir_cluster)
-            .map(|(_, contig, len)| (*contig, *len))
-            .unwrap_or((false, 0));
-        let res = find_in_dir(
-            self.io,
-            self.meta,
-            dir_cluster,
-            is_contiguous,
-            data_len,
-            name,
-            self.upcase.as_ref(),
-        )?;
-        if let Some(ref e) = res
-            && e.is_dir()
-        {
-            if self.dir_streams.len() >= 256 {
-                self.dir_streams.clear();
-            }
-            self.dir_streams
-                .retain(|(cluster, _, _)| *cluster != e.first_cluster());
-            self.dir_streams.push((
-                e.first_cluster(),
-                e.stream.is_contiguous(),
-                e.stream.data_length.get(),
-            ));
-        }
-        Ok(res)
-    }
-
-    fn is_dir(&self, entry: &Self::Entry) -> bool {
-        entry.is_dir()
-    }
-
-    fn entry_node(&self, entry: &Self::Entry) -> Self::NodeId {
-        entry.first_cluster()
-    }
-}
-
-impl<'a, IO: RimRead + ?Sized> ExFatResolver<'a, IO> {
-    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
-        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
-        crate::ensure!(is_dir, FsResolverError::Invalid("Not a directory"));
-
-        let (is_contiguous, data_len) = self
-            .dir_streams
-            .iter()
-            .find(|(c, _, _)| *c == cluster)
-            .map(|(_, contig, len)| (*contig, *len))
-            .unwrap_or((false, 0));
-
-        let entries = read_dir_entries(self.io, self.meta, cluster, is_contiguous, data_len)?;
-        let entries_string = entries
-            .into_iter()
-            .map(|entry| entry.name())
-            .collect::<Result<Vec<String>, _>>()?;
-        Ok(entries_string)
-    }
-}
 
 fn for_each_dir_run<IO, F>(
     io: &mut IO,
@@ -193,7 +57,7 @@ fn name_matches(
     }
 }
 
-fn read_dir_entries<IO: RimRead + ?Sized>(
+pub(crate) fn read_dir_entries<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExFatMeta,
     start_cluster: u32,

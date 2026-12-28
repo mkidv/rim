@@ -18,7 +18,6 @@ use alloc::{
     vec::Vec,
 };
 
-use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsResolverError, FsResolverResult};
 use rimfs_core::normalize_fs_path;
@@ -54,15 +53,6 @@ pub struct ElToritoBootEntry {
     pub sector_count_512: u16,
     /// Size in bytes.
     pub size_bytes: u64,
-}
-
-/// Filesystem resolver for ISO 9660 images (supporting Joliet and Rock Ridge extensions).
-pub struct IsoResolver<'a, IO: RimRead + ?Sized> {
-    io: &'a mut IO,
-    _meta: &'a IsoMeta,
-    index: PathIndex<IsoResolvedEntry>,
-    pub is_joliet: bool,
-    status: FsResolverResult<()>,
 }
 
 pub(crate) fn el_torito_efi_boot_entry<IO: RimRead + ?Sized>(
@@ -220,305 +210,281 @@ pub(crate) fn open_el_torito_efi_image<IO: RimRead + ?Sized>(
     }
 }
 
-impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
-    pub fn try_new(io: &'a mut IO, meta: &'a IsoMeta) -> FsResolverResult<Self> {
-        let mut resolver = Self {
-            io,
-            _meta: meta,
-            index: PathIndex::new(),
-            is_joliet: false,
-            status: Ok(()),
-        };
-        resolver.load_tree()?;
-        Ok(resolver)
+/// Loads the ISO 9660 / Joliet / Rock Ridge directory tree into a `PathIndex`.
+pub(crate) fn load_index<IO: RimRead + ?Sized>(
+    io: &mut IO,
+) -> FsResolverResult<PathIndex<IsoResolvedEntry>> {
+    let pvd_buf: IsoVolumeDescriptor = io.read_struct(16 * ISO_SECTOR_SIZE as u64)?;
+
+    if &pvd_buf.standard_id != ISO_STANDARD_ID || pvd_buf.kind != VD_PRIMARY {
+        return Err(FsResolverError::Invalid("Not a valid ISO 9660 image"));
     }
 
-    pub(crate) fn from_index(
-        io: &'a mut IO,
-        meta: &'a IsoMeta,
-        index: PathIndex<IsoResolvedEntry>,
-    ) -> Self {
-        Self {
-            io,
-            _meta: meta,
-            index,
-            is_joliet: false,
-            status: Ok(()),
-        }
+    let mut svd_buf = IsoVolumeDescriptor::default();
+    let mut root_lba = pvd_buf.root.header.extent_lba.get()?;
+    let mut root_size = pvd_buf.root.header.data_length.get()? as u64;
+    let mut use_joliet = false;
+
+    if io
+        .read_struct::<IsoVolumeDescriptor>(17 * ISO_SECTOR_SIZE as u64)
+        .map(|value| svd_buf = value)
+        .is_ok()
+        && &svd_buf.standard_id == ISO_STANDARD_ID
+        && svd_buf.kind == VD_SUPPLEMENTARY
+        && &svd_buf.escape_sequences[..3] == JOLIET_ESCAPE_UCS2_LVL3
+    {
+        root_lba = svd_buf.root.header.extent_lba.get()?;
+        root_size = svd_buf.root.header.data_length.get()? as u64;
+        use_joliet = true;
     }
 
-    pub(crate) fn into_index(self) -> PathIndex<IsoResolvedEntry> {
-        self.index
-    }
-
-    /// Loads the directory tree starting from PVD or Joliet SVD.
-    fn load_tree(&mut self) -> FsResolverResult<()> {
-        let pvd_buf: IsoVolumeDescriptor = self.io.read_struct(16 * ISO_SECTOR_SIZE as u64)?;
-
-        if &pvd_buf.standard_id != ISO_STANDARD_ID || pvd_buf.kind != VD_PRIMARY {
-            return Err(FsResolverError::Invalid("Not a valid ISO 9660 image"));
-        }
-
-        let mut svd_buf = IsoVolumeDescriptor::default();
-        let mut root_lba = pvd_buf.root.header.extent_lba.get()?;
-        let mut root_size = pvd_buf.root.header.data_length.get()? as u64;
-        let mut use_joliet = false;
-
-        if self
-            .io
-            .read_struct::<IsoVolumeDescriptor>(17 * ISO_SECTOR_SIZE as u64)
-            .map(|value| svd_buf = value)
-            .is_ok()
-            && &svd_buf.standard_id == ISO_STANDARD_ID
-            && svd_buf.kind == VD_SUPPLEMENTARY
-            && &svd_buf.escape_sequences[..3] == JOLIET_ESCAPE_UCS2_LVL3
-        {
-            root_lba = svd_buf.root.header.extent_lba.get()?;
-            root_size = svd_buf.root.header.data_length.get()? as u64;
-            use_joliet = true;
-        }
-
-        self.is_joliet = use_joliet;
-        self.read_directory_recursive(root_lba, root_size, "", use_joliet)?;
-        Ok(())
-    }
-
-    /// Recursively reads Directory Records starting from the given LBA and size.
-    fn read_directory_recursive(
-        &mut self,
-        lba: u32,
-        size: u64,
-        cur_path: &str,
-        is_joliet: bool,
-    ) -> FsResolverResult<()> {
-        let phys_offset = checked_iso_offset(lba)?;
-        let total_len = self.io.total_size().unwrap_or(0);
-        let dir_len = checked_region_len(
-            phys_offset,
-            size,
-            total_len,
-            "Directory extent exceeds ISO bounds",
-        )?;
-        let mut dir_buf = vec![0; dir_len];
-        self.io.read_at(phys_offset, &mut dir_buf)?;
-
-        let mut offset = 0;
-        while offset < dir_buf.len() {
-            let sector_rem = ISO_SECTOR_SIZE - (offset % ISO_SECTOR_SIZE);
-            if offset + 1 > dir_buf.len() {
-                break;
-            }
-            let rec_len = dir_buf[offset] as usize;
-            if rec_len == 0 {
-                offset += sector_rem;
-                continue;
-            }
-            if offset + rec_len > dir_buf.len() {
-                break;
-            }
-
-            let entry_buf = &dir_buf[offset..offset + rec_len];
-            offset += rec_len;
-
-            if entry_buf.len() < 33 {
-                continue;
-            }
-
-            let (header, tail) = IsoDirectoryHeader::ref_from_prefix(entry_buf)
-                .map_err(|_| FsResolverError::Invalid("Invalid directory header"))?;
-            let entry_lba = header.extent_lba.get()?;
-            let entry_size = header.data_length.get()? as u64;
-            let dt = parse_iso_binary_datetime(&header.recorded);
-            let is_dir = (header.flags & DIR_FLAG_DIRECTORY) != 0;
-            let is_hidden = (header.flags & 0x01) != 0;
-            let name_len = header.name_len as usize;
-
-            if 33 + name_len > entry_buf.len() {
-                continue;
-            }
-
-            let raw_name_bytes = &tail[..name_len];
-            if raw_name_bytes == [0] || raw_name_bytes == [1] {
-                continue;
-            }
-
-            // Extract Name and Rock Ridge extensions
-            let mut name = if is_joliet {
-                decode_ucs2_be(raw_name_bytes)
-            } else {
-                let s = core::str::from_utf8(raw_name_bytes).unwrap_or("");
-                // Strip ISO version suffix (e.g. ";1")
-                s.split(';').next().unwrap_or(s).to_string()
-            };
-
-            let mut mode = None;
-            let mut uid = None;
-            let mut gid = None;
-            let mut is_symlink = false;
-            let mut symlink_target = None;
-
-            let mut susp_offset = 33 + name_len;
-            if !susp_offset.is_multiple_of(2) {
-                susp_offset += 1;
-            }
-
-            while susp_offset + 4 <= entry_buf.len() {
-                let sig = [entry_buf[susp_offset], entry_buf[susp_offset + 1]];
-                let field_len = entry_buf[susp_offset + 2] as usize;
-                if field_len < 4 || susp_offset + field_len > entry_buf.len() {
-                    break;
-                }
-                let field_data = &entry_buf[susp_offset..susp_offset + field_len];
-                susp_offset += field_len;
-
-                match &sig {
-                    b"PX" => {
-                        if field_data.len() >= 36 {
-                            mode = Some(get_both_u32(&field_data[4..12])?);
-                            uid = Some(get_both_u32(&field_data[20..28])?);
-                            gid = Some(get_both_u32(&field_data[28..36])?);
-                        }
-                    }
-                    b"NM" => {
-                        if field_data.len() >= 5
-                            && let Ok(rr_name) = core::str::from_utf8(&field_data[5..])
-                        {
-                            name = rr_name.to_string();
-                        }
-                    }
-                    b"SL" if field_data.len() >= 7 => {
-                        let comp_len = field_data[6] as usize;
-                        if 7 + comp_len <= field_data.len()
-                            && let Ok(target) = core::str::from_utf8(&field_data[7..7 + comp_len])
-                        {
-                            is_symlink = true;
-                            symlink_target = Some(target.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            let full_entry_path = if cur_path.is_empty() {
-                name.clone()
-            } else {
-                format!("{}/{}", cur_path, name)
-            };
-
-            self.index.insert_with_kind(
-                &full_entry_path,
-                IsoResolvedEntry {
-                    name,
-                    lba: entry_lba,
-                    size: entry_size,
-                    is_dir,
-                    is_hidden,
-                    is_symlink,
-                    symlink_target,
-                    mode,
-                    uid,
-                    gid,
-                    modified: dt,
-                },
-                is_dir,
-            );
-
-            if is_dir && entry_lba != lba {
-                self.read_directory_recursive(entry_lba, entry_size, &full_entry_path, is_joliet)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub(crate) fn file_extent(&mut self, path: &str) -> FsResolverResult<(u64, u64)> {
-        self.status?;
-        let clean = normalize_fs_path(path);
-        let entry = self
-            .index
-            .get(clean)
-            .cloned()
-            .ok_or(FsResolverError::NotFound)?;
-
-        if entry.is_dir {
-            return Err(FsResolverError::Invalid("Not a file"));
-        }
-
-        let phys_offset = checked_iso_offset(entry.lba)?;
-        Ok((phys_offset, entry.size))
-    }
+    let mut index = PathIndex::new();
+    read_directory_recursive(io, &mut index, root_lba, root_size, "", use_joliet)?;
+    Ok(index)
 }
 
-impl<'a, IO: RimRead + ?Sized> IsoResolver<'a, IO> {
-    pub(crate) fn read_dir(&mut self, path: &str) -> FsResolverResult<Vec<String>> {
-        self.status?;
-        let clean = normalize_fs_path(path);
-        let trimmed = clean.trim_end_matches('/');
-        if self.index.get(trimmed).is_some_and(|entry| !entry.is_dir) {
-            return Err(FsResolverError::Invalid("Path is not a directory"));
+/// Recursively reads Directory Records starting from the given LBA and size.
+fn read_directory_recursive<IO: RimRead + ?Sized>(
+    io: &mut IO,
+    index: &mut PathIndex<IsoResolvedEntry>,
+    lba: u32,
+    size: u64,
+    cur_path: &str,
+    is_joliet: bool,
+) -> FsResolverResult<()> {
+    let phys_offset = checked_iso_offset(lba)?;
+    let total_len = io.total_size().unwrap_or(0);
+    let dir_len = checked_region_len(
+        phys_offset,
+        size,
+        total_len,
+        "Directory extent exceeds ISO bounds",
+    )?;
+    let mut dir_buf = vec![0; dir_len];
+    io.read_at(phys_offset, &mut dir_buf)?;
+
+    let mut offset = 0;
+    while offset < dir_buf.len() {
+        let sector_rem = ISO_SECTOR_SIZE - (offset % ISO_SECTOR_SIZE);
+        if offset + 1 > dir_buf.len() {
+            break;
         }
-        if !self.index.is_dir(trimmed) {
-            return Err(FsResolverError::NotFound);
+        let rec_len = dir_buf[offset] as usize;
+        if rec_len == 0 {
+            offset += sector_rem;
+            continue;
         }
-        Ok(self.index.children(trimmed).unwrap_or_default())
+        if offset + rec_len > dir_buf.len() {
+            break;
+        }
+
+        let entry_buf = &dir_buf[offset..offset + rec_len];
+        offset += rec_len;
+
+        if entry_buf.len() < 33 {
+            continue;
+        }
+
+        let (header, tail) = IsoDirectoryHeader::ref_from_prefix(entry_buf)
+            .map_err(|_| FsResolverError::Invalid("Invalid directory header"))?;
+        let entry_lba = header.extent_lba.get()?;
+        let entry_size = header.data_length.get()? as u64;
+        let dt = parse_iso_binary_datetime(&header.recorded);
+        let is_dir = (header.flags & DIR_FLAG_DIRECTORY) != 0;
+        let is_hidden = (header.flags & 0x01) != 0;
+        let name_len = header.name_len as usize;
+
+        if 33 + name_len > entry_buf.len() {
+            continue;
+        }
+
+        let raw_name_bytes = &tail[..name_len];
+        if raw_name_bytes == [0] || raw_name_bytes == [1] {
+            continue;
+        }
+
+        // Extract Name and Rock Ridge extensions
+        let mut name = if is_joliet {
+            decode_ucs2_be(raw_name_bytes)
+        } else {
+            let s = core::str::from_utf8(raw_name_bytes).unwrap_or("");
+            // Strip ISO version suffix (e.g. ";1")
+            s.split(';').next().unwrap_or(s).to_string()
+        };
+
+        let mut mode = None;
+        let mut uid = None;
+        let mut gid = None;
+        let mut is_symlink = false;
+        let mut symlink_target = None;
+
+        let mut susp_offset = 33 + name_len;
+        if !susp_offset.is_multiple_of(2) {
+            susp_offset += 1;
+        }
+
+        while susp_offset + 4 <= entry_buf.len() {
+            let sig = [entry_buf[susp_offset], entry_buf[susp_offset + 1]];
+            let field_len = entry_buf[susp_offset + 2] as usize;
+            if field_len < 4 || susp_offset + field_len > entry_buf.len() {
+                break;
+            }
+            let field_data = &entry_buf[susp_offset..susp_offset + field_len];
+            susp_offset += field_len;
+
+            match &sig {
+                b"PX" => {
+                    if field_data.len() >= 36 {
+                        mode = Some(get_both_u32(&field_data[4..12])?);
+                        uid = Some(get_both_u32(&field_data[20..28])?);
+                        gid = Some(get_both_u32(&field_data[28..36])?);
+                    }
+                }
+                b"NM" => {
+                    if field_data.len() >= 5
+                        && let Ok(rr_name) = core::str::from_utf8(&field_data[5..])
+                    {
+                        name = rr_name.to_string();
+                    }
+                }
+                b"SL" if field_data.len() >= 7 => {
+                    let comp_len = field_data[6] as usize;
+                    if 7 + comp_len <= field_data.len()
+                        && let Ok(target) = core::str::from_utf8(&field_data[7..7 + comp_len])
+                    {
+                        is_symlink = true;
+                        symlink_target = Some(target.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let full_entry_path = if cur_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", cur_path, name)
+        };
+
+        index.insert_with_kind(
+            &full_entry_path,
+            IsoResolvedEntry {
+                name,
+                lba: entry_lba,
+                size: entry_size,
+                is_dir,
+                is_hidden,
+                is_symlink,
+                symlink_target,
+                mode,
+                uid,
+                gid,
+                modified: dt,
+            },
+            is_dir,
+        );
+
+        if is_dir && entry_lba != lba {
+            read_directory_recursive(
+                io,
+                index,
+                entry_lba,
+                entry_size,
+                &full_entry_path,
+                is_joliet,
+            )?;
+        }
     }
 
-    pub(crate) fn read_link(&mut self, path: &str) -> FsResolverResult<String> {
-        self.status?;
-        let clean = normalize_fs_path(path);
-        let entry = self
-            .index
-            .get(clean)
-            .cloned()
-            .ok_or(FsResolverError::NotFound)?;
+    Ok(())
+}
 
-        if !entry.is_symlink {
-            return Err(FsResolverError::Invalid("Entry is not a symbolic link"));
-        }
+pub(crate) fn file_extent(
+    index: &PathIndex<IsoResolvedEntry>,
+    path: &str,
+) -> FsResolverResult<(u64, u64)> {
+    let clean = normalize_fs_path(path);
+    let entry = index.get(clean).ok_or(FsResolverError::NotFound)?;
 
-        entry
-            .symlink_target
-            .ok_or(FsResolverError::Invalid("No symlink target found"))
+    if entry.is_dir {
+        return Err(FsResolverError::Invalid("Not a file"));
     }
 
-    pub(crate) fn read_attributes(&mut self, path: &str) -> FsResolverResult<FileAttributes> {
-        self.status?;
-        let clean = normalize_fs_path(path);
-        let trimmed = clean.trim_end_matches('/');
-        if trimmed.is_empty() {
-            return Ok(FileAttributes::new_dir());
-        }
+    let phys_offset = checked_iso_offset(entry.lba)?;
+    Ok((phys_offset, entry.size))
+}
 
-        if let Some(entry) = self.index.get(trimmed) {
-            let kind = if entry.is_symlink {
-                NodeKind::Symlink
-            } else if entry.is_dir {
-                NodeKind::Directory
-            } else {
-                NodeKind::Regular
-            };
-
-            let mut attr = match kind {
-                NodeKind::Directory => FileAttributes::new_dir(),
-                NodeKind::Symlink => FileAttributes::new_symlink(),
-                _ => FileAttributes::new_file(),
-            };
-
-            attr.read_only = true;
-            attr.hidden = entry.is_hidden;
-            attr.mode = entry.mode;
-            attr.uid = entry.uid;
-            attr.gid = entry.gid;
-            attr.modified = entry.modified;
-            return Ok(attr);
-        }
-
-        if self.index.is_dir(trimmed) {
-            return Ok(FileAttributes::new_dir());
-        }
-
-        Err(FsResolverError::NotFound)
+pub(crate) fn read_dir(
+    index: &PathIndex<IsoResolvedEntry>,
+    path: &str,
+) -> FsResolverResult<Vec<String>> {
+    let clean = normalize_fs_path(path);
+    let trimmed = clean.trim_end_matches('/');
+    if index.get(trimmed).is_some_and(|entry| !entry.is_dir) {
+        return Err(FsResolverError::Invalid("Path is not a directory"));
     }
+    if !index.is_dir(trimmed) {
+        return Err(FsResolverError::NotFound);
+    }
+    Ok(index.children(trimmed).unwrap_or_default())
+}
+
+pub(crate) fn read_link(
+    index: &PathIndex<IsoResolvedEntry>,
+    path: &str,
+) -> FsResolverResult<String> {
+    let clean = normalize_fs_path(path);
+    let entry = index.get(clean).ok_or(FsResolverError::NotFound)?;
+
+    if !entry.is_symlink {
+        return Err(FsResolverError::Invalid("Entry is not a symbolic link"));
+    }
+
+    entry
+        .symlink_target
+        .clone()
+        .ok_or(FsResolverError::Invalid("No symlink target found"))
+}
+
+pub(crate) fn read_attributes(
+    index: &PathIndex<IsoResolvedEntry>,
+    path: &str,
+) -> FsResolverResult<FileAttributes> {
+    let clean = normalize_fs_path(path);
+    let trimmed = clean.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(FileAttributes::new_dir());
+    }
+
+    if let Some(entry) = index.get(trimmed) {
+        let kind = if entry.is_symlink {
+            NodeKind::Symlink
+        } else if entry.is_dir {
+            NodeKind::Directory
+        } else {
+            NodeKind::Regular
+        };
+
+        let mut attr = match kind {
+            NodeKind::Directory => FileAttributes::new_dir(),
+            NodeKind::Symlink => FileAttributes::new_symlink(),
+            _ => FileAttributes::new_file(),
+        };
+
+        attr.read_only = true;
+        attr.hidden = entry.is_hidden;
+        attr.mode = entry.mode;
+        attr.uid = entry.uid;
+        attr.gid = entry.gid;
+        attr.modified = entry.modified;
+        return Ok(attr);
+    }
+
+    if index.is_dir(trimmed) {
+        return Ok(FileAttributes::new_dir());
+    }
+
+    Err(FsResolverError::NotFound)
 }
 
 fn checked_iso_offset(lba: u32) -> FsResolverResult<u64> {

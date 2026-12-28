@@ -22,13 +22,16 @@ use crate::core::cursor::ClusterCursor;
 use crate::core::errors::FsError;
 use crate::core::meta::FsMeta;
 use crate::core::resolver::FileAttributes;
+use crate::core::resolver::FsResolverResult;
+use crate::core::resolver::walker::{WalkerDataSource, walk_path};
 use crate::core::vfs::{
     FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExFatMeta;
+use crate::types::ExFatEntries;
 use crate::upcase::UpcaseHandle;
-use read_ops::ExFatResolver;
+use read_ops::{find_in_dir, read_dir_entries};
 
 #[derive(Debug)]
 struct PendingDir {
@@ -81,6 +84,8 @@ pub struct ExFatVfs<IO> {
     io: IO,
     meta: ExFatMeta,
     write: ExFatWriteState,
+    read_upcase: Option<UpcaseHandle>,
+    dir_streams: Vec<(u32, bool, u64)>,
 }
 
 impl<IO> ExFatVfs<IO> {
@@ -89,6 +94,8 @@ impl<IO> ExFatVfs<IO> {
             io,
             meta,
             write: ExFatWriteState::new(false),
+            read_upcase: None,
+            dir_streams: Vec::new(),
         }
     }
 
@@ -97,6 +104,8 @@ impl<IO> ExFatVfs<IO> {
             io,
             meta,
             write: ExFatWriteState::new(true),
+            read_upcase: None,
+            dir_streams: Vec::new(),
         }
     }
 
@@ -136,6 +145,117 @@ impl<IO: RimRead> ExFatVfs<IO> {
         }
         Ok(())
     }
+
+    fn ensure_read_upcase(&mut self) -> FsVfsResult<()> {
+        if self.read_upcase.is_none() {
+            let upcase = UpcaseHandle::from_io(&mut self.io, &self.meta)?;
+            self.read_upcase = Some(upcase);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_entry(&mut self, path: &str) -> FsVfsResult<ExFatEntries> {
+        self.ensure_read_upcase()?;
+        self.dir_streams.clear();
+        let entry = walk_path(self, path)?.ok_or(FsVfsError::InvalidPath(
+            "Cannot resolve file entry for root",
+        ))?;
+        Ok(entry)
+    }
+
+    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
+        self.ensure_read_upcase()?;
+        self.dir_streams.clear();
+        let trimmed = path.trim().trim_matches(['/', '\\']);
+        if trimmed.is_empty() || trimmed == "." {
+            return Ok((true, self.meta.root_unit(), 0));
+        }
+        let entry = walk_path(self, path)?.ok_or(FsVfsError::NotFound)?;
+        Ok((entry.is_dir(), entry.first_cluster(), entry.size()))
+    }
+
+    pub(crate) fn read_dir_entries_raw(&mut self, path: &str) -> FsVfsResult<Vec<ExFatEntries>> {
+        let (is_dir, cluster, _) = self.resolve_entry_info(path)?;
+        if !is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+        let (is_contiguous, data_len) = self
+            .dir_streams
+            .iter()
+            .find(|(c, _, _)| *c == cluster)
+            .map(|(_, contig, len)| (*contig, *len))
+            .unwrap_or((false, 0));
+        Ok(read_dir_entries(
+            &mut self.io,
+            &self.meta,
+            cluster,
+            is_contiguous,
+            data_len,
+        )?)
+    }
+
+    pub(crate) fn read_dir_names(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
+        let entries = self.read_dir_entries_raw(path)?;
+        let mut names = Vec::with_capacity(entries.len());
+        for entry in entries {
+            names.push(entry.name()?);
+        }
+        Ok(names)
+    }
+}
+
+impl<IO: RimRead> WalkerDataSource for ExFatVfs<IO> {
+    type Entry = ExFatEntries;
+    type NodeId = u32;
+
+    fn root_node(&self) -> Self::NodeId {
+        self.meta.root_unit()
+    }
+
+    fn find_entry(
+        &mut self,
+        dir_cluster: Self::NodeId,
+        name: &str,
+    ) -> FsResolverResult<Option<Self::Entry>> {
+        let (is_contiguous, data_len) = self
+            .dir_streams
+            .iter()
+            .find(|(c, _, _)| *c == dir_cluster)
+            .map(|(_, contig, len)| (*contig, *len))
+            .unwrap_or((false, 0));
+        let res = find_in_dir(
+            &mut self.io,
+            &self.meta,
+            dir_cluster,
+            is_contiguous,
+            data_len,
+            name,
+            self.read_upcase.as_ref(),
+        )?;
+        if let Some(ref e) = res
+            && e.is_dir()
+        {
+            if self.dir_streams.len() >= 256 {
+                self.dir_streams.clear();
+            }
+            self.dir_streams
+                .retain(|(cluster, _, _)| *cluster != e.first_cluster());
+            self.dir_streams.push((
+                e.first_cluster(),
+                e.stream.is_contiguous(),
+                e.stream.data_length.get(),
+            ));
+        }
+        Ok(res)
+    }
+
+    fn is_dir(&self, entry: &Self::Entry) -> bool {
+        entry.is_dir()
+    }
+
+    fn entry_node(&self, entry: &Self::Entry) -> Self::NodeId {
+        entry.first_cluster()
+    }
 }
 
 impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
@@ -166,8 +286,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
         if trimmed.is_empty() || trimmed == "." {
             return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
         }
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let entry = resolver.resolve_entry(path)?;
+        let entry = self.resolve_entry(path)?;
         let attr = entry.attr();
         if entry.is_dir() {
             Ok(VfsStat::new_dir(attr))
@@ -178,14 +297,12 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
+        self.read_dir_names(path)
     }
 
     fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let entries = resolver.read_dir_entries_raw(path)?;
+        let entries = self.read_dir_entries_raw(path)?;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
             let name = entry.name()?;
@@ -202,19 +319,18 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         self.ensure_readable()?;
-        let mut resolver = ExFatResolver::new(&mut self.io, &self.meta);
-        let (is_dir, first_cluster, size) = resolver.resolve_entry_info(path)?;
-        if is_dir {
+        let entry = self.resolve_entry(path)?;
+        if entry.is_dir() {
             return Err(FsVfsError::IsADirectory);
         }
+        let size = entry.size();
         if size == 0 {
             return Ok(Box::new(rimio::SliceRimIO::new(&[])));
         }
+        let first_cluster = entry.first_cluster();
         let mut extents = Vec::new();
         let cs = self.meta.bytes_per_cluster as u64;
         let total_size = size as u64;
-        let entry = resolver.resolve_entry(path)?;
-        drop(resolver);
 
         if entry.stream.is_contiguous() {
             let phys = self.meta.unit_offset(first_cluster);

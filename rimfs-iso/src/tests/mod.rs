@@ -2,7 +2,7 @@ pub mod conformance;
 pub mod spec_compliance;
 
 use super::*;
-use crate::vfs::read_ops::IsoResolver;
+use crate::vfs::IsoVfs;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::formatter::FsFormatter;
 use rimfs_core::injector::FsTreeInjector;
@@ -279,8 +279,8 @@ fn test_iso_fallible_try_new_and_unsupported_incremental_mutation() {
     let mut empty_buf = [0u8; 100 * ISO_SECTOR_SIZE];
     let mut io = MemRimIO::new(&mut empty_buf);
 
-    // try_new should fail on an unformatted ISO image
-    let res = IsoResolver::try_new(&mut io, &meta);
+    // open should fail on an unformatted ISO image
+    let res = IsoVfs::open(&mut io);
     assert!(res.is_err());
 
     // write_file / write_dir / set_root_context must return Unsupported

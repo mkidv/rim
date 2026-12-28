@@ -6,7 +6,7 @@ use alloc::{string::String, vec, vec::Vec};
 use std::{string::String, vec, vec::Vec};
 
 use super::ExtVfs;
-use super::read_ops::ExtResolver;
+use super::read_ops;
 use crate::allocator::ExtAllocator;
 use crate::constant::*;
 use crate::core::allocator::FsAllocator;
@@ -264,12 +264,11 @@ impl<IO: RimIO> ExtVfs<IO> {
     fn read_dir_state(&mut self, dir_ino: u32) -> FsVfsResult<ExtDirState> {
         let block_size = self.meta.block_size as usize;
         let (inode_buf, extents, size) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            let inode_buf = resolver.read_inode(dir_ino)?;
+            let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, dir_ino)?;
             let (hdr, _) = ExtInodeHeader::ref_from_prefix(&inode_buf)
                 .map_err(|_| FsVfsError::Corrupted("Truncated directory inode"))?;
             let size = hdr.i_size_lo.get() as u64 | ((hdr.i_size_high.get() as u64) << 32);
-            let extents = resolver.inode_extents(&inode_buf, size)?;
+            let extents = read_ops::inode_extents(&mut self.io, &self.meta, &inode_buf, size)?;
             (inode_buf, extents, size)
         };
         if size == 0 || !size.is_multiple_of(block_size as u64) {
@@ -398,10 +397,7 @@ impl<IO: RimIO> ExtVfs<IO> {
         allocator: &mut ExtAllocator<'_>,
         ino: u32,
     ) -> FsVfsResult<()> {
-        let inode_buf = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.read_inode(ino)?
-        };
+        let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, ino)?;
         let blocks = self.collect_inode_physical_blocks(&inode_buf)?;
         allocator
             .blocks
@@ -440,10 +436,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let norm_path = normalize_vfs_path(path)?;
         let (parent_path, name) = split_ext_parent_and_name(&norm_path)?;
 
-        let (parent_is_dir, parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_ino, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -519,10 +512,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let norm_path = normalize_vfs_path(path)?;
         let (parent_path, name) = split_ext_parent_and_name(&norm_path)?;
 
-        let (parent_is_dir, parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_ino, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -628,10 +618,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let norm_path = normalize_vfs_path(path)?;
         let (parent_path, name) = split_ext_parent_and_name(&norm_path)?;
 
-        let (parent_is_dir, parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_ino, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -697,10 +684,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let (from_parent, from_name) = split_ext_parent_and_name(&from_norm)?;
         let (to_parent, to_name) = split_ext_parent_and_name(&to_norm)?;
 
-        let (src_parent_is_dir, src_parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&from_parent)?
-        };
+        let (src_parent_is_dir, src_parent_ino, _) = self.resolve_entry_info(&from_parent)?;
         if !src_parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -747,10 +731,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         }
 
         // Cross-directory rename
-        let (dst_parent_is_dir, dst_parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&to_parent)?
-        };
+        let (dst_parent_is_dir, dst_parent_ino, _) = self.resolve_entry_info(&to_parent)?;
         if !dst_parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }
@@ -817,10 +798,7 @@ impl<IO: RimIO> FsVfsMut for ExtVfs<IO> {
         let norm_path = normalize_vfs_path(path)?;
         let (parent_path, name) = split_ext_parent_and_name(&norm_path)?;
 
-        let (parent_is_dir, parent_ino, _) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_entry_info(&parent_path)?
-        };
+        let (parent_is_dir, parent_ino, _) = self.resolve_entry_info(&parent_path)?;
         if !parent_is_dir {
             return Err(FsVfsError::NotADirectory);
         }

@@ -14,7 +14,6 @@ use std::{
 };
 
 use super::NtfsVfs;
-use super::read_ops::NtfsResolver;
 use crate::allocator::NtfsAllocator;
 use crate::attr::{NtfsFileAttributes, NtfsFileAttributesExt};
 use crate::constant::{
@@ -184,10 +183,7 @@ impl<IO: RimIO> NtfsVfs<IO> {
     }
 
     fn resolve_dir_mft(&mut self, path: &str) -> FsVfsResult<u64> {
-        let (found, mft_num, _) = {
-            let mut resolver = NtfsResolver::new(&mut self.io, &self.meta);
-            resolver.resolve_path_internal(path)?
-        };
+        let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsVfsError::NotFound);
         }
@@ -518,6 +514,7 @@ impl<IO: RimIO> NtfsVfs<IO> {
         allocator: &mut NtfsAllocator<'_>,
         mft_allocator: &mut MftAllocator<'_>,
     ) -> FsVfsResult<()> {
+        self.invalidate_read_cache();
         mft_allocator
             .flush(&mut self.io)
             .map_err(FsVfsError::from)?;
@@ -1073,6 +1070,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
             self.guard.poison();
             return Err(FsVfsError::IO(e));
         }
+        self.invalidate_read_cache();
         self.batch_dirty = false;
         self.guard.commit_batch()
     }
@@ -1102,6 +1100,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
                 "NTFS batch import currently targets volume root '/'",
             ));
         }
+        self.invalidate_read_cache();
         let mut injector = NtfsInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree_from_vfs(src, src_path) {
             Ok(counts) => Ok(counts),
@@ -1120,6 +1119,7 @@ impl<IO: RimIO> FsVfsMut for NtfsVfs<IO> {
                 "NTFS batch import currently targets volume root '/'",
             ));
         }
+        self.invalidate_read_cache();
         let mut injector = NtfsInjector::new(&mut self.io, &self.meta)?;
         match injector.inject_tree(node) {
             Ok(()) => Ok(FsNodeCounts::default()),

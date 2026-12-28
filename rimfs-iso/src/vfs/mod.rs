@@ -27,7 +27,6 @@ use crate::core::vfs::{
 use crate::injector::IsoInjector;
 use crate::meta::IsoMeta;
 use crate::types::{ISO_SECTOR_SIZE, ISO_STANDARD_ID, VD_PRIMARY};
-use read_ops::IsoResolver;
 
 /// Unified generic ISO 9660 / Joliet / Rock Ridge VFS structure.
 ///
@@ -77,7 +76,7 @@ impl<IO: RimRead> IsoVfs<IO> {
     pub fn open(mut io: IO) -> FsVfsResult<Self> {
         let len = io.total_size().unwrap_or(0);
         let meta = IsoMeta::new(len, None)?;
-        let index = IsoResolver::try_new(&mut io, &meta)?.into_index();
+        let index = read_ops::load_index(&mut io)?;
         Ok(Self {
             io,
             meta,
@@ -87,18 +86,11 @@ impl<IO: RimRead> IsoVfs<IO> {
         })
     }
 
-    /// Runs `f` with a resolver backed by the lazily cached ISO directory index.
-    fn with_resolver<T>(
-        &mut self,
-        f: impl FnOnce(&mut IsoResolver<'_, IO>) -> FsVfsResult<T>,
-    ) -> FsVfsResult<T> {
-        let mut resolver = match self.cached_index.take() {
-            Some(index) => IsoResolver::from_index(&mut self.io, &self.meta, index),
-            None => IsoResolver::try_new(&mut self.io, &self.meta)?,
-        };
-        let res = f(&mut resolver);
-        self.cached_index = Some(resolver.into_index());
-        res
+    fn ensure_index(&mut self) -> FsVfsResult<&PathIndex<IsoResolvedEntry>> {
+        if self.cached_index.is_none() {
+            self.cached_index = Some(read_ops::load_index(&mut self.io)?);
+        }
+        Ok(self.cached_index.as_ref().unwrap())
     }
 
     /// Locates the EFI boot entry in the El Torito Boot Catalog if present.
@@ -138,32 +130,37 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        self.with_resolver(|resolver| {
-            let attr = resolver.read_attributes(path)?;
-            if attr.is_dir() {
-                Ok(VfsStat::new_dir(attr))
-            } else if attr.is_symlink() {
-                let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
-                Ok(VfsStat::new_symlink(target_len, attr))
-            } else {
-                let (_, size) = resolver.file_extent(path)?;
-                Ok(VfsStat::new_file(size, attr))
-            }
-        })
+        let index = self.ensure_index()?;
+        let attr = read_ops::read_attributes(index, path)?;
+        if attr.is_dir() {
+            Ok(VfsStat::new_dir(attr))
+        } else if attr.is_symlink() {
+            let target_len = read_ops::read_link(index, path)
+                .ok()
+                .map(|s| s.len() as u64);
+            Ok(VfsStat::new_symlink(target_len, attr))
+        } else {
+            let (_, size) = read_ops::file_extent(index, path)?;
+            Ok(VfsStat::new_file(size, attr))
+        }
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        self.with_resolver(|resolver| Ok(resolver.read_dir(path)?))
+        let index = self.ensure_index()?;
+        Ok(read_ops::read_dir(index, path)?)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        let (phys_offset, size) = self.with_resolver(|resolver| Ok(resolver.file_extent(path)?))?;
+        let (phys_offset, size) = {
+            let index = self.ensure_index()?;
+            read_ops::file_extent(index, path)?
+        };
         Ok(Box::new(rimio::extent::ExtentRimRead::from_contiguous(
             &mut self.io,
             phys_offset,
@@ -175,7 +172,8 @@ impl<IO: RimRead> FsVfs for IsoVfs<IO> {
         if self.create_mode {
             return Err(FsVfsError::Unsupported("ISO create-only VFS cannot read"));
         }
-        self.with_resolver(|resolver| Ok(resolver.read_link(path)?))
+        let index = self.ensure_index()?;
+        Ok(read_ops::read_link(index, path)?)
     }
 }
 

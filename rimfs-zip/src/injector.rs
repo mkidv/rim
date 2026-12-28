@@ -677,7 +677,6 @@ mod regression_tests {
     use super::*;
     use crate::core::vfs::FsVfs;
     use crate::vfs::ZipVfs;
-    use crate::vfs::read_ops::ZipResolver;
     use alloc::vec;
     use rimio::RimWrite;
     #[test]
@@ -721,7 +720,7 @@ mod regression_tests {
         }
         let mut damaged = rimio::MemRimIO::new(&mut good);
         damaged.write_at(central, &[0; 4]).unwrap();
-        assert!(ZipResolver::try_new(&mut damaged, &meta).is_err());
+        assert!(ZipVfs::open(&mut damaged).is_err());
     }
     #[cfg(feature = "deflate")]
     #[test]
@@ -744,8 +743,8 @@ mod regression_tests {
         let central = injector.current_offset;
         injector.flush().unwrap();
         {
-            let mut resolver = ZipResolver::with_payload_budget(&mut io, &meta, 1024);
-            assert!(resolver.open_file("probe").is_err());
+            let mut vfs = ZipVfs::new(&mut io, meta.clone()).with_payload_budget(1024);
+            assert!(vfs.open_file("probe").is_err());
         }
         {
             let mut vfs = ZipVfs::new(&mut io, meta.clone());

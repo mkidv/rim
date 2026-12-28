@@ -16,14 +16,17 @@ use std::{boxed::Box, string::String, vec::Vec};
 use rimio::{RimIO, RimIOError, RimRead};
 
 use crate::checker::ExtChecker;
+use crate::constant::EXT_ROOT_INODE;
 use crate::core::checker::VerifyReport;
 use crate::core::errors::FsError;
+use crate::core::resolver::walker::{WalkerDataSource, walk_path};
+use crate::core::resolver::{FileAttributes, FsResolverResult};
 use crate::core::vfs::{
     FsDriver, FsVfs, FsVfsError, FsVfsMut, FsVfsResult, ProbeMatch, VfsCapabilities, VfsDirEntry,
     VfsMutationGuard, VfsStat,
 };
 use crate::meta::ExtMeta;
-use read_ops::ExtResolver;
+use read_ops::ExtDirEntry;
 
 /// Unified generic ext2/3/4 VFS structure.
 ///
@@ -82,6 +85,42 @@ impl<IO: RimRead> ExtVfs<IO> {
         let meta = ExtMeta::from_io(&mut io)?;
         Ok(Self::new_mut(io, meta))
     }
+
+    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
+        match walk_path(self, path)? {
+            Some(entry) => {
+                let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, entry.inode)?;
+                let size = read_ops::inode_size(&inode_buf) as usize;
+                Ok((entry.is_dir(), entry.inode, size))
+            }
+            None => Ok((true, EXT_ROOT_INODE, 0)),
+        }
+    }
+}
+
+impl<IO: RimRead> WalkerDataSource for ExtVfs<IO> {
+    type Entry = ExtDirEntry;
+    type NodeId = u32;
+
+    fn root_node(&self) -> Self::NodeId {
+        EXT_ROOT_INODE
+    }
+
+    fn find_entry(
+        &mut self,
+        dir_inode: Self::NodeId,
+        name: &str,
+    ) -> FsResolverResult<Option<Self::Entry>> {
+        read_ops::find_in_dir(&mut self.io, &self.meta, dir_inode, name)
+    }
+
+    fn is_dir(&self, entry: &Self::Entry) -> bool {
+        entry.is_dir()
+    }
+
+    fn entry_node(&self, entry: &Self::Entry) -> Self::NodeId {
+        entry.inode
+    }
 }
 
 impl<IO: RimRead> FsVfs for ExtVfs<IO> {
@@ -114,55 +153,67 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
         self.guard.ensure_not_poisoned()?;
-        let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-        let attr = resolver.read_attributes(path)?;
+        let Some(entry) = walk_path(self, path)? else {
+            return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
+        };
+        let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, entry.inode)?;
+        let attr = read_ops::parse_attributes(&inode_buf, entry.is_dir());
+        let size = read_ops::inode_size(&inode_buf);
         if attr.is_dir() {
             Ok(VfsStat::new_dir(attr))
         } else if attr.is_symlink() {
-            let target_len = resolver.read_link(path).ok().map(|s| s.len() as u64);
-            Ok(VfsStat::new_symlink(target_len, attr))
+            Ok(VfsStat::new_symlink(Some(size), attr))
         } else {
-            let mut f = resolver.open_file(path)?;
-            let size = f.total_size().map_err(FsVfsError::IO)?;
             Ok(VfsStat::new_file(size, attr))
         }
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
         self.guard.ensure_not_poisoned()?;
-        let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_dir(path)?)
+        let (is_dir, inode, _) = self.resolve_entry_info(path)?;
+        if !is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+        let entries = read_ops::read_dir_entries(&mut self.io, &self.meta, inode)?;
+        Ok(entries.into_iter().map(|e| e.name).collect())
     }
 
     fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
         self.guard.ensure_not_poisoned()?;
-        let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-        let raw = resolver.stat_dir_entries(path)?;
-        Ok(raw
-            .into_iter()
-            .map(|(name, attr, size)| VfsDirEntry {
-                name,
+        let (is_dir, inode, _) = self.resolve_entry_info(path)?;
+        if !is_dir {
+            return Err(FsVfsError::NotADirectory);
+        }
+        let entries = read_ops::read_dir_entries(&mut self.io, &self.meta, inode)?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, entry.inode)?;
+            let attr = read_ops::parse_attributes(&inode_buf, entry.is_dir());
+            let size = if attr.is_dir() {
+                None
+            } else {
+                Some(read_ops::inode_size(&inode_buf))
+            };
+            out.push(VfsDirEntry {
+                name: entry.name,
                 stat: VfsStat { size, attr },
-            })
-            .collect())
+            });
+        }
+        Ok(out)
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
         self.guard.ensure_not_poisoned()?;
-        let (extents, total_size) = {
-            let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-            let (is_dir, inode, size) = resolver.resolve_entry_info(path)?;
-            if is_dir {
-                return Err(FsVfsError::IsADirectory);
-            }
-            if size == 0 {
-                return Ok(Box::new(rimio::SliceRimIO::new(&[])));
-            }
-            let inode_buf = resolver.read_inode(inode)?;
-            let total_size = size as u64;
-            let extents = resolver.inode_extents(&inode_buf, total_size)?;
-            (extents, total_size)
-        };
+        let (is_dir, inode, size) = self.resolve_entry_info(path)?;
+        if is_dir {
+            return Err(FsVfsError::IsADirectory);
+        }
+        if size == 0 {
+            return Ok(Box::new(rimio::SliceRimIO::new(&[])));
+        }
+        let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, inode)?;
+        let total_size = size as u64;
+        let extents = read_ops::inode_extents(&mut self.io, &self.meta, &inode_buf, total_size)?;
         Ok(Box::new(rimio::extent::ExtentRimRead::new(
             &mut self.io,
             extents,
@@ -172,8 +223,12 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
         self.guard.ensure_not_poisoned()?;
-        let mut resolver = ExtResolver::new(&mut self.io, &self.meta);
-        Ok(resolver.read_link(path)?)
+        let entry = walk_path(self, path)?.ok_or(FsVfsError::NotFound)?;
+        Ok(read_ops::read_link_inode(
+            &mut self.io,
+            &self.meta,
+            entry.inode,
+        )?)
     }
 }
 
