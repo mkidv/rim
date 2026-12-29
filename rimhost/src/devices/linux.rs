@@ -2,6 +2,7 @@
 
 //! Linux physical drive discovery (`/sys/block` + `/proc/mounts`) and raw `/dev/*` I/O.
 
+use std::ffi::c_ulong;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
@@ -10,10 +11,10 @@ use anyhow::{Context, Result, bail};
 
 use super::{PhysicalDriveInfo, RawOpenOptions};
 
-const BLKRRPART: u64 = 0x125f;
+const BLKRRPART: c_ulong = 0x125f;
 
 unsafe extern "C" {
-    fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn ioctl(fd: i32, request: c_ulong, ...) -> i32;
 }
 
 fn read_sys_str(path: &Path) -> Option<String> {
@@ -113,8 +114,12 @@ pub(super) fn open_raw_drive(info: &PhysicalDriveInfo, options: RawOpenOptions) 
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(!options.read_only);
-    opts.open(&info.device_path)
-        .with_context(|| format!("Failed to open '{}' (root/disk privileges required)", info.device_path))
+    opts.open(&info.device_path).with_context(|| {
+        format!(
+            "Failed to open '{}' (root/disk privileges required)",
+            info.device_path
+        )
+    })
 }
 
 pub(super) fn reread_partition_table(file: &File) -> Result<()> {

@@ -103,5 +103,10 @@ pub(super) fn open_raw_drive(info: &PhysicalDriveInfo, options: RawOpenOptions) 
         .read(true)
         .write(!options.read_only)
         .open(&info.device_path)
-        .with_context(|| format!("Failed to open '{}' (root privileges required)", info.device_path))
+        .with_context(|| {
+            format!(
+                "Failed to open '{}' (root privileges required)",
+                info.device_path
+            )
+        })
 }

@@ -49,10 +49,10 @@ pub mod prelude {
     pub use super::RimWrite;
     pub use super::RimWriteExt;
     pub use super::RimWriteStructExt;
-    pub use super::copy_range;
-    pub use super::errors::*;
     #[cfg(feature = "alloc")]
     pub use super::aligned::AlignedBlockRimIO;
+    pub use super::copy_range;
+    pub use super::errors::*;
     #[cfg(feature = "alloc")]
     pub use super::extent::{ExtentRimRead, IoExtent};
     #[cfg(feature = "alloc")]

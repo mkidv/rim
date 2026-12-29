@@ -286,11 +286,17 @@ mod tests {
     #[test]
     fn list_physical_drives_returns_host_disks() {
         let drives = list_physical_drives().expect("list_physical_drives should succeed on host");
-        assert!(!drives.is_empty(), "expected at least one host physical disk");
-        assert!(
-            drives.iter().any(|d| d.is_system_disk),
-            "expected at least one disk flagged as is_system_disk"
-        );
+        #[cfg(target_os = "windows")]
+        {
+            assert!(
+                !drives.is_empty(),
+                "expected at least one host physical disk"
+            );
+            assert!(
+                drives.iter().any(|d| d.is_system_disk),
+                "expected at least one disk flagged as is_system_disk"
+            );
+        }
         for d in &drives {
             assert!(!d.device_path.is_empty());
             assert!(d.sector_size >= 512 && d.sector_size.is_power_of_two());

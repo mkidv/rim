@@ -27,7 +27,9 @@ unsafe impl Sync for AlignedBuf {}
 impl AlignedBuf {
     fn new(len: usize, align: usize) -> RimIOResult<Self> {
         if len == 0 || !align.is_power_of_two() || !len.is_multiple_of(align) {
-            return Err(RimIOError::Invalid("AlignedBuf: invalid length or alignment"));
+            return Err(RimIOError::Invalid(
+                "AlignedBuf: invalid length or alignment",
+            ));
         }
         let layout = Layout::from_size_align(len, align)
             .map_err(|_| RimIOError::Invalid("AlignedBuf: layout error"))?;
@@ -196,8 +198,7 @@ impl<IO: RimIO> RimWrite for AlignedBlockRimIO<IO> {
                     }
                     if partial_tail {
                         let tail_off = chunk_bytes - self.sector_size;
-                        let tail_slice =
-                            &mut self.bounce.as_mut_slice()[tail_off..chunk_bytes];
+                        let tail_slice = &mut self.bounce.as_mut_slice()[tail_off..chunk_bytes];
                         self.inner
                             .read_at(cur_aligned + tail_off as u64, tail_slice)?;
                     }

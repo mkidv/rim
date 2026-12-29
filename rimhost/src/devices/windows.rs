@@ -384,8 +384,8 @@ pub(super) fn open_raw_drive(
         for letter in &info.mountpoints {
             let trimmed = letter.trim_end_matches('\\');
             let vol_path = format!(r"\\.\{trimmed}");
-            let owned = open_win_handle(&vol_path, GENERIC_READ | GENERIC_WRITE, 0)
-                .with_context(|| {
+            let owned =
+                open_win_handle(&vol_path, GENERIC_READ | GENERIC_WRITE, 0).with_context(|| {
                     format!("Failed to open volume '{vol_path}' for locking (run as Administrator)")
                 })?;
             ioctl_no_data(owned.0, FSCTL_LOCK_VOLUME).with_context(|| {
@@ -438,7 +438,6 @@ pub(super) fn open_raw_drive(
 
 /// Sends `IOCTL_DISK_UPDATE_PROPERTIES` so Windows rescans the updated partition table.
 pub(super) fn update_disk_properties(file: &File) -> Result<()> {
-    let raw = file.as_raw_handle() as *mut c_void;
-    ioctl_no_data(raw, IOCTL_DISK_UPDATE_PROPERTIES)
-        .context("IOCTL_DISK_UPDATE_PROPERTIES failed")
+    let raw = file.as_raw_handle();
+    ioctl_no_data(raw, IOCTL_DISK_UPDATE_PROPERTIES).context("IOCTL_DISK_UPDATE_PROPERTIES failed")
 }
