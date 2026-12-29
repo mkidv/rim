@@ -11,6 +11,7 @@
 mod macros;
 
 pub mod cmd_builder;
+pub mod devices;
 
 #[cfg(target_os = "windows")]
 pub mod windows;

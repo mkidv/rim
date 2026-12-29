@@ -159,6 +159,16 @@ impl FileRimIO {
             partition_offset: 0,
         }
     }
+
+    #[inline]
+    pub fn file(&self) -> &std::fs::File {
+        &self.file
+    }
+
+    #[inline]
+    pub fn file_mut(&mut self) -> &mut std::fs::File {
+        &mut self.file
+    }
 }
 
 #[cfg(feature = "std")]

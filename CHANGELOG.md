@@ -4,6 +4,17 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.1] - 2026-12-29
+
+### Added
+
+*   **Sector-Aligned Block I/O (`rimio`)**:
+    *   Add `no_std + alloc` `AlignedBlockRimIO<IO>` adapter translating arbitrary unaligned `read_at`/`write_at` calls into strictly `sector_size`-aligned (`512` B / `4096` B) transfers using a sector-aligned 64 KiB heap bounce buffer with partial boundary read-modify-write.
+    *   Add `FileRimIO::file()` and `FileRimIO::file_mut()` accessors (`feature = "std"`).
+*   **Native Physical Drive Discovery & Raw Block I/O (`rimhost`)**:
+    *   Add `rimhost::devices` module exposing `PhysicalDriveInfo`, `RawOpenOptions`, `list_physical_drives()`, and `RawDeviceRimIO` (`impl RimIO + Drop`) backed by `AlignedBlockRimIO`.
+    *   Implement zero-external-process drive discovery and raw I/O on Windows (pure `kernel32.dll` syscalls: `GetLogicalDrives`, `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX`, `IOCTL_STORAGE_QUERY_PROPERTY`, `FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`, `IOCTL_DISK_UPDATE_PROPERTIES`) and Linux (`/sys/block`, `/proc/mounts`, `ioctl(BLKRRPART)`), plus macOS `/dev/rdiskN` support, with default write refusal on active OS system/boot disks (`is_system_disk`).
+
 ## [0.12.0] - 2026-12-29
 
 > See [`docs/MIGRATION_0_12.md`](docs/MIGRATION_0_12.md) for a step-by-step migration guide from `0.11.x` (`*Resolver` / `StdInjector` / `copy_tree`) to `FsVfs`, `FsVfsMut`, `copy_vfs`, and `rimdisk::DiskSession`.
