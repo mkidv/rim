@@ -165,6 +165,92 @@ impl<'a, IO: RimIO + ?Sized> TarInjector<'a, IO> {
         self.current_offset += TAR_BLOCK_SIZE as u64;
         Ok(())
     }
+
+    /// Returns the exact logical archive size in bytes written so far (including trailer after `flush`).
+    #[inline]
+    pub(crate) fn bytes_written(&self) -> u64 {
+        self.current_offset
+    }
+
+    /// Streams an existing TAR entry from `src` into this injector without materializing its payload.
+    pub(crate) fn copy_raw_entry(
+        &mut self,
+        name: &str,
+        entry: &TarEntry<'_>,
+        src: &mut dyn RimRead,
+    ) -> FsInjectorResult {
+        let mut out_name = normalize_fs_path(name).to_string();
+        if entry.is_dir() {
+            if !out_name.ends_with('/') {
+                out_name.push('/');
+            }
+            return self.write_header(
+                &out_name,
+                0,
+                entry.mode,
+                entry.uid,
+                entry.gid,
+                entry.mtime,
+                DIRTYPE,
+                "",
+            );
+        }
+        if entry.is_symlink() {
+            return self.write_header(
+                &out_name,
+                0,
+                entry.mode,
+                entry.uid,
+                entry.gid,
+                entry.mtime,
+                SYMTYPE,
+                &entry.link_name,
+            );
+        }
+
+        self.write_header(
+            &out_name,
+            entry.size,
+            entry.mode,
+            entry.uid,
+            entry.gid,
+            entry.mtime,
+            REGTYPE,
+            "",
+        )?;
+
+        if entry.size > 0 {
+            let chunk_len = (64 * 1024usize).min(usize::try_from(entry.size).unwrap_or(64 * 1024));
+            let mut scratch = alloc::vec![0u8; chunk_len];
+            let mut remaining = entry.size;
+            let mut src_off = entry.data_offset;
+            while remaining > 0 {
+                let to_copy = remaining.min(scratch.len() as u64) as usize;
+                src.read_at(src_off, &mut scratch[..to_copy])?;
+                self.io.write_at(self.current_offset, &scratch[..to_copy])?;
+                self.current_offset = self
+                    .current_offset
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                src_off = src_off
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                remaining -= to_copy as u64;
+            }
+
+            let pad =
+                (TAR_BLOCK_SIZE - (entry.size % TAR_BLOCK_SIZE as u64) as usize) % TAR_BLOCK_SIZE;
+            if pad > 0 {
+                let zeros = [0u8; TAR_BLOCK_SIZE];
+                self.io.write_at(self.current_offset, &zeros[..pad])?;
+                self.current_offset = self
+                    .current_offset
+                    .checked_add(pad as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'a, IO: RimIO + ?Sized> FsTreeInjector<TarHandle> for TarInjector<'a, IO> {
