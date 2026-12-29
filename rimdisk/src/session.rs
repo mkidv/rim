@@ -945,9 +945,12 @@ impl<'a> DiskSession<'a> {
                 }
                 Ok(vfs.rebuild_to(dst)?)
             }
-            _ => Err(DiskError::Unsupported(
-                "edit_archive_to is only supported for ZIP, TAR, and ISO9660 archives",
-            )),
+            _ => {
+                let _ = (bounded, dst, f);
+                Err(DiskError::Unsupported(
+                    "edit_archive_to is only supported for ZIP, TAR, and ISO9660 archives",
+                ))
+            }
         }
     }
 
