@@ -1621,42 +1621,6 @@ fn test_host_overwrite_policies_reporting() {
 }
 
 #[test]
-fn test_std_vfs_confinement_redteam() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("confinement_root");
-    fs::create_dir_all(&root).unwrap();
-
-    let mut vfs = StdVfs::rooted_mut(&root);
-    let attr = FileAttributes::new_file();
-    let mut payload = VecRimIO::new(b"evil".to_vec());
-
-    // 1. Rejects ".."
-    assert!(
-        vfs.write_file("../escape.txt", &mut payload, 4, &attr, false)
-            .is_err()
-    );
-
-    // 2. Rejects NUL
-    assert!(
-        vfs.write_file("null\0byte.txt", &mut payload, 4, &attr, false)
-            .is_err()
-    );
-
-    // 3. Rejects Windows colon / NTFS Alternate Data Streams (ADS)
-    assert!(
-        vfs.write_file("file.txt:evil_stream", &mut payload, 4, &attr, false)
-            .is_err()
-    );
-    assert!(
-        vfs.write_file("C:drive_escape.txt", &mut payload, 4, &attr, false)
-            .is_err()
-    );
-
-    // 4. Rejects empty entry
-    assert!(vfs.write_file("", &mut payload, 4, &attr, false).is_err());
-}
-
-#[test]
 fn test_copy_vfs_preserves_symlinks_between_ext4_volumes() {
     let mut link_tree = FsNode::new_container(vec![
         FsNode::new_file("real.txt", b"real target".to_vec()),

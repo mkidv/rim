@@ -265,7 +265,7 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsVfsError::NotFound);
@@ -285,7 +285,7 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsVfsError::NotFound);
@@ -296,7 +296,7 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
     }
 
     fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsVfsError::NotFound);
@@ -321,7 +321,7 @@ impl<IO: RimRead> FsVfs for NtfsVfs<IO> {
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (found, mft_num, _) = self.resolve_path_internal(path)?;
         if !found {
             return Err(FsVfsError::NotFound);

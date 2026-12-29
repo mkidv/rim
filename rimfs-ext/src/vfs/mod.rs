@@ -152,7 +152,7 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
     }
 
     fn stat(&mut self, path: &str) -> FsVfsResult<VfsStat> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let Some(entry) = walk_path(self, path)? else {
             return Ok(VfsStat::new_dir(FileAttributes::new_dir()));
         };
@@ -169,7 +169,7 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
     }
 
     fn read_dir(&mut self, path: &str) -> FsVfsResult<Vec<String>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (is_dir, inode, _) = self.resolve_entry_info(path)?;
         if !is_dir {
             return Err(FsVfsError::NotADirectory);
@@ -179,7 +179,7 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
     }
 
     fn read_dir_entries(&mut self, path: &str) -> FsVfsResult<Vec<VfsDirEntry>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (is_dir, inode, _) = self.resolve_entry_info(path)?;
         if !is_dir {
             return Err(FsVfsError::NotADirectory);
@@ -203,7 +203,7 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
     }
 
     fn open_file<'b>(&'b mut self, path: &str) -> FsVfsResult<Box<dyn RimRead + 'b>> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let (is_dir, inode, size) = self.resolve_entry_info(path)?;
         if is_dir {
             return Err(FsVfsError::IsADirectory);
@@ -221,7 +221,7 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
     }
 
     fn read_link(&mut self, path: &str) -> FsVfsResult<String> {
-        self.guard.ensure_not_poisoned()?;
+        self.guard.ensure_readable()?;
         let entry = walk_path(self, path)?.ok_or(FsVfsError::NotFound)?;
         Ok(read_ops::read_link_inode(
             &mut self.io,

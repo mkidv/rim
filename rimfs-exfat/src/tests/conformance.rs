@@ -3,8 +3,13 @@
 //! Generic FsFilesystem contract conformance suite for exFAT.
 
 use crate::filesystem::ExFat;
+use crate::formatter::ExFatFormatter;
 use crate::meta::ExFatMeta;
-use rimfs_core::testing::{FsCapabilities, test_fs_contract_compliance};
+use crate::vfs::ExFatFsDriver;
+use rimfs_core::formatter::FsFormatter;
+use rimfs_core::testing::{
+    FsCapabilities, test_fs_contract_compliance, test_vfs_mut_contract_compliance,
+};
 use rimio::MemRimIO;
 
 #[test]
@@ -24,4 +29,15 @@ fn test_exfat_conformance() {
     };
 
     test_fs_contract_compliance::<ExFat, _, _>(&mut io, &meta, caps);
+}
+
+#[test]
+fn test_exfat_vfs_mut_conformance() {
+    let meta = ExFatMeta::new(16 * 1024 * 1024, Some("EXFAT_RW")).unwrap();
+    let mut disk = vec![0u8; meta.volume_size_bytes as usize];
+    {
+        let mut io = MemRimIO::new(&mut disk);
+        ExFatFormatter::new(&mut io, &meta).format(false).unwrap();
+    }
+    test_vfs_mut_contract_compliance(&ExFatFsDriver::new(), &disk);
 }

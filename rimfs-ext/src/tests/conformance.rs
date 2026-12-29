@@ -3,8 +3,13 @@
 //! Generic FsFilesystem contract conformance suite for EXT.
 
 use crate::filesystem::Ext;
+use crate::formatter::ExtFormatter;
 use crate::meta::ExtMeta;
-use rimfs_core::testing::{FsCapabilities, test_fs_contract_compliance};
+use crate::vfs::ExtFsDriver;
+use rimfs_core::formatter::FsFormatter;
+use rimfs_core::testing::{
+    FsCapabilities, test_fs_contract_compliance, test_vfs_mut_contract_compliance,
+};
 use rimio::MemRimIO;
 
 #[test]
@@ -23,4 +28,19 @@ fn test_ext4_conformance() {
     };
 
     test_fs_contract_compliance::<Ext, _, _>(&mut io, &meta, caps);
+}
+
+#[test]
+fn test_ext4_and_ext2_vfs_mut_conformance() {
+    for meta in [
+        ExtMeta::new(16 * 1024 * 1024, Some("EXT4_RW")).unwrap(),
+        ExtMeta::new_ext2(16 * 1024 * 1024, Some("EXT2_RW")).unwrap(),
+    ] {
+        let mut disk = vec![0u8; meta.volume_size_bytes as usize];
+        {
+            let mut io = MemRimIO::new(&mut disk);
+            ExtFormatter::new(&mut io, &meta).format(false).unwrap();
+        }
+        test_vfs_mut_contract_compliance(&ExtFsDriver::new(), &disk);
+    }
 }

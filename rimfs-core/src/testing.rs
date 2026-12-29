@@ -17,9 +17,15 @@ use crate::{
     formatter::FsFormatter,
     injector::FsTreeInjector,
     resolver::{FileAttributes, FsNode},
-    vfs::{FsVfs, FsVfsError, FsVfsResult, VfsCapabilities, VfsStat},
+    vfs::{
+        AbortOutcome, FsDriver, FsVfs, FsVfsError, FsVfsResult, MutationState, VfsCapabilities,
+        VfsStat,
+    },
 };
-use rimio::{RimIO, prelude::VecRimIO};
+use rimio::{
+    RimIO,
+    prelude::{MemRimIO, SliceRimIO, VecRimIO},
+};
 
 pub struct ExpectedFile<'a> {
     pub path: &'a str,
@@ -815,5 +821,284 @@ where
             assert_no_errors(&FS::checker(io, meta).check_all().unwrap());
         }
         // No rollback or clean-checker guarantee is assumed after failed mutation.
+    }
+}
+
+/// I/O adapter that fails on the Nth write call (0-based), leaving reads intact.
+struct WriteFaultIO<IO> {
+    inner: IO,
+    writes_remaining: usize,
+}
+
+impl<IO> WriteFaultIO<IO> {
+    fn new(inner: IO, allow_writes: usize) -> Self {
+        Self {
+            inner,
+            writes_remaining: allow_writes,
+        }
+    }
+}
+
+impl<IO: rimio::RimRead> rimio::RimRead for WriteFaultIO<IO> {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> rimio::RimIOResult {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn total_size(&mut self) -> rimio::RimIOResult<u64> {
+        self.inner.total_size()
+    }
+}
+
+impl<IO: rimio::RimWrite> rimio::RimWrite for WriteFaultIO<IO> {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> rimio::RimIOResult {
+        if self.writes_remaining == 0 {
+            return Err(rimio::RimIOError::Other("injected write fault"));
+        }
+        self.writes_remaining -= 1;
+        self.inner.write_at(offset, data)
+    }
+
+    fn flush(&mut self) -> rimio::RimIOResult {
+        self.inner.flush()
+    }
+}
+
+impl<IO: rimio::RimIO> rimio::RimIO for WriteFaultIO<IO> {
+    fn set_offset(&mut self, offset: u64) -> u64 {
+        self.inner.set_offset(offset)
+    }
+
+    fn partition_offset(&self) -> u64 {
+        self.inner.partition_offset()
+    }
+}
+
+/// Universal conformance contract for any mutable filesystem implementing `FsDriver` + `FsVfsMut`.
+///
+/// Takes a freshly formatted disk image buffer and validates:
+/// 1. Interactive CRUD (`create_dir`, `write_file`, `stat`, streaming `open_file`).
+/// 2. `read_dir_entries` parity with `read_dir` + `stat`.
+/// 3. Overwrite semantics (`overwrite = false` -> `AlreadyExists`, `overwrite = true` -> clean replace).
+/// 4. `rename` (same-dir, cross-dir, case-only on case-insensitive engines).
+/// 5. `remove` (file, empty dir, `DirectoryNotEmpty` on non-empty dir).
+/// 6. Batch lifecycle (`begin_batch`, read rejection, clean `abort_batch`, `commit_batch`,
+///    and dirty `abort_batch` -> `Poisoned`).
+/// 7. Mid-mutation write fault injection -> `Poisoned` and fail-closed refusal.
+/// 8. Strict read-only `FsDriver::check()` integrity after all normal mutations.
+pub fn test_vfs_mut_contract_compliance(driver: &dyn FsDriver, formatted_disk: &[u8]) {
+    // Phase 1: Full interactive CRUD + batch commit + read-only checker
+    let mut disk = formatted_disk.to_vec();
+    {
+        let mut vfs = driver
+            .open_mut(Box::new(MemRimIO::new(&mut disk)), None)
+            .expect("open_mut failed on freshly formatted disk");
+        let caps = vfs.capabilities();
+        assert!(caps.can_read && caps.can_write);
+        assert_eq!(vfs.mutation_state(), MutationState::Ready);
+
+        // Create directories & files (small + multi-block)
+        vfs.create_dir("/docs", &FileAttributes::new_dir())
+            .expect("create_dir /docs failed");
+        vfs.create_dir("/extra", &FileAttributes::new_dir())
+            .expect("create_dir /extra failed");
+
+        let mut small = SliceRimIO::new(b"hello vfs contract");
+        vfs.write_file(
+            "/readme.txt",
+            &mut small,
+            18,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .expect("write_file /readme.txt failed");
+
+        let large_payload: Vec<u8> = (0..8192).map(|i| ((i * 37) % 251) as u8).collect();
+        let mut large = SliceRimIO::new(&large_payload);
+        vfs.write_file(
+            "/docs/large.bin",
+            &mut large,
+            large_payload.len() as u64,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .expect("write_file /docs/large.bin failed");
+
+        let mut note = SliceRimIO::new(b"contract note");
+        vfs.write_file(
+            "/extra/note.txt",
+            &mut note,
+            13,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .expect("write_file /extra/note.txt failed");
+
+        // Streaming read verification via open_file()
+        {
+            let mut stream = vfs.open_file("/docs/large.bin").expect("open_file failed");
+            assert_eq!(stream.total_size().unwrap(), large_payload.len() as u64);
+            let mut slice = [0u8; 257];
+            stream.read_at(4000, &mut slice).unwrap();
+            assert_eq!(&slice, &large_payload[4000..4257]);
+        }
+
+        // Parity between read_dir_entries() and read_dir() + stat()
+        let dir_entries = vfs
+            .read_dir_entries("/docs")
+            .expect("read_dir_entries /docs failed");
+        let names = vfs.read_dir("/docs").expect("read_dir /docs failed");
+        assert_eq!(dir_entries.len(), names.len());
+        for entry in &dir_entries {
+            let st = vfs
+                .stat(&alloc::format!("/docs/{}", entry.name))
+                .expect("stat parity failed");
+            assert_eq!(entry.stat.size, st.size, "size mismatch for {}", entry.name);
+            assert_eq!(
+                entry.stat.is_dir(),
+                st.is_dir(),
+                "kind mismatch for {}",
+                entry.name
+            );
+        }
+
+        // Duplicate without overwrite must fail with AlreadyExists
+        let mut dup = SliceRimIO::new(b"dup");
+        assert_eq!(
+            vfs.write_file(
+                "/readme.txt",
+                &mut dup,
+                3,
+                &FileAttributes::new_file(),
+                false,
+            ),
+            Err(FsVfsError::AlreadyExists)
+        );
+
+        // Safe overwrite/replace (small -> multi-block)
+        if caps.can_replace {
+            let updated_payload: Vec<u8> = (0..6000).map(|i| ((i * 13) % 251) as u8).collect();
+            let mut updated = SliceRimIO::new(&updated_payload);
+            vfs.write_file(
+                "/readme.txt",
+                &mut updated,
+                updated_payload.len() as u64,
+                &FileAttributes::new_file(),
+                true,
+            )
+            .expect("overwrite /readme.txt failed");
+            assert_eq!(vfs.read_file("/readme.txt").unwrap(), updated_payload);
+        }
+
+        // Rename: case-only (on case-insensitive FS) + cross-dir file + cross-dir directory
+        if caps.can_rename {
+            if !caps.case_sensitive {
+                vfs.rename("/readme.txt", "/README.TXT")
+                    .expect("case-only rename failed");
+                assert!(vfs.try_exists("/README.TXT").unwrap());
+            } else {
+                vfs.rename("/readme.txt", "/readme_renamed.txt")
+                    .expect("same-dir rename failed");
+                assert!(vfs.try_exists("/readme_renamed.txt").unwrap());
+                assert!(!vfs.try_exists("/readme.txt").unwrap());
+            }
+
+            vfs.rename("/extra/note.txt", "/docs/moved.txt")
+                .expect("cross-dir file rename failed");
+            assert_eq!(vfs.read_file("/docs/moved.txt").unwrap(), b"contract note");
+            assert_eq!(vfs.stat("/extra/note.txt"), Err(FsVfsError::NotFound));
+
+            vfs.create_dir("/extra/sub", &FileAttributes::new_dir())
+                .expect("create_dir /extra/sub failed");
+            vfs.rename("/extra/sub", "/docs/sub_moved")
+                .expect("cross-dir dir rename failed");
+            assert!(vfs.stat("/docs/sub_moved").unwrap().is_dir());
+        }
+
+        // Remove: non-empty dir fails with DirectoryNotEmpty, then empty dir & files succeed
+        if caps.can_delete {
+            assert_eq!(vfs.remove("/docs"), Err(FsVfsError::DirectoryNotEmpty));
+            vfs.remove("/extra")
+                .expect("remove empty dir /extra failed");
+            assert_eq!(vfs.stat("/extra"), Err(FsVfsError::NotFound));
+            if caps.can_rename {
+                vfs.remove("/docs/moved.txt")
+                    .expect("remove /docs/moved.txt failed");
+                vfs.remove("/docs/sub_moved")
+                    .expect("remove /docs/sub_moved failed");
+                assert_eq!(vfs.stat("/docs/moved.txt"), Err(FsVfsError::NotFound));
+            }
+        }
+
+        // Batch lifecycle: clean abort -> Ready, then commit -> Ready
+        vfs.begin_batch().expect("begin_batch failed");
+        assert_eq!(vfs.mutation_state(), MutationState::BatchActive);
+        assert!(matches!(vfs.stat("/"), Err(FsVfsError::InvalidState(_))));
+        assert_eq!(
+            vfs.abort_batch().expect("clean abort failed"),
+            AbortOutcome::Clean
+        );
+        assert_eq!(vfs.mutation_state(), MutationState::Ready);
+
+        vfs.begin_batch().expect("second begin_batch failed");
+        let mut batched = SliceRimIO::new(b"batched payload");
+        vfs.write_file(
+            "/docs/batch.txt",
+            &mut batched,
+            15,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .expect("write_file in batch failed");
+        vfs.commit_batch().expect("commit_batch failed");
+        assert_eq!(vfs.mutation_state(), MutationState::Ready);
+        assert_eq!(
+            vfs.read_file("/docs/batch.txt").unwrap(),
+            b"batched payload"
+        );
+    }
+
+    // Read-only integrity check after all mutations
+    let report = driver
+        .check(&mut SliceRimIO::new(&disk), None)
+        .expect("post-mutation driver.check() failed");
+    assert_no_errors(&report);
+
+    // Phase 2: Dirty batch abort must transition to Poisoned
+    {
+        let mut dirty_disk = formatted_disk.to_vec();
+        let mut vfs = driver
+            .open_mut(Box::new(MemRimIO::new(&mut dirty_disk)), None)
+            .expect("open_mut for dirty batch test failed");
+        vfs.begin_batch().unwrap();
+        vfs.create_dir("/partial_batch", &FileAttributes::new_dir())
+            .unwrap();
+        assert_eq!(vfs.abort_batch().unwrap(), AbortOutcome::Poisoned);
+        assert!(vfs.is_poisoned());
+        assert_eq!(vfs.mutation_state(), MutationState::Poisoned);
+        assert_eq!(vfs.stat("/"), Err(FsVfsError::Poisoned));
+    }
+
+    // Phase 3: Mid-mutation write fault injection must poison the session
+    {
+        let mut fault_disk = formatted_disk.to_vec();
+        let fault_io = WriteFaultIO::new(MemRimIO::new(&mut fault_disk), 1);
+        let mut vfs = driver
+            .open_mut(Box::new(fault_io), None)
+            .expect("open_mut with WriteFaultIO failed");
+        let mut payload = SliceRimIO::new(b"faulted payload");
+        let res = vfs.write_file(
+            "/faulted.bin",
+            &mut payload,
+            15,
+            &FileAttributes::new_file(),
+            false,
+        );
+        assert!(
+            matches!(res, Err(FsVfsError::IO(_))),
+            "expected IO error on write fault, got {res:?}"
+        );
+        assert!(vfs.is_poisoned());
+        assert_eq!(vfs.mutation_state(), MutationState::Poisoned);
+        assert_eq!(vfs.stat("/"), Err(FsVfsError::Poisoned));
     }
 }

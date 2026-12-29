@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-//! Generic FsFilesystem contract conformance suite for FAT.
+//! Generic FsFilesystem & FsVfsMut contract conformance suite for FAT.
 
 use crate::filesystem::Fat;
+use crate::formatter::FatFormatter;
 use crate::meta::FatMeta;
-use rimfs_core::testing::{FsCapabilities, test_fs_contract_compliance};
+use crate::vfs::FatFsDriver;
+use rimfs_core::formatter::FsFormatter;
+use rimfs_core::testing::{
+    FsCapabilities, test_fs_contract_compliance, test_vfs_mut_contract_compliance,
+};
 use rimio::MemRimIO;
 
 #[test]
@@ -43,4 +48,21 @@ fn test_fat16_conformance() {
     };
 
     test_fs_contract_compliance::<Fat, _, _>(&mut io, &meta, caps);
+}
+
+#[test]
+fn test_fat_all_variants_vfs_mut_conformance() {
+    for meta in [
+        FatMeta::new_fat32(33 * 1024 * 1024, Some("FAT32_RW")).unwrap(),
+        FatMeta::new_fat16(16 * 1024 * 1024, Some("FAT16_RW")).unwrap(),
+        FatMeta::new_fat12(1440 * 1024, Some("FAT12_RW")).unwrap(),
+        FatMeta::new_rimfat(33 * 1024 * 1024, Some("RIM_RW")).unwrap(),
+    ] {
+        let mut disk = vec![0u8; meta.volume_size_bytes as usize];
+        {
+            let mut io = MemRimIO::new(&mut disk);
+            FatFormatter::new(&mut io, &meta).format(false).unwrap();
+        }
+        test_vfs_mut_contract_compliance(&FatFsDriver::new(), &disk);
+    }
 }

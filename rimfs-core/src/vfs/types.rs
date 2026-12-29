@@ -169,6 +169,18 @@ impl VfsMutationGuard {
         }
     }
 
+    /// Rejects reads when the session is poisoned or has an active uncommitted batch.
+    #[inline]
+    pub fn ensure_readable(&self) -> FsVfsResult<()> {
+        match self.state {
+            MutationState::Ready => Ok(()),
+            MutationState::BatchActive => Err(FsVfsError::InvalidState(
+                "Cannot read while a batch is active",
+            )),
+            MutationState::Poisoned => Err(FsVfsError::Poisoned),
+        }
+    }
+
     /// Marks the session as poisoned (terminal state).
     #[inline]
     pub fn poison(&mut self) {
