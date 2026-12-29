@@ -18,6 +18,8 @@ pub mod stats;
 pub mod utils;
 
 // Backend modules
+#[cfg(feature = "alloc")]
+pub mod aligned;
 pub mod mem;
 #[cfg(feature = "alloc")]
 mod sparse;
@@ -50,6 +52,8 @@ pub mod prelude {
     pub use super::copy_range;
     pub use super::errors::*;
     #[cfg(feature = "alloc")]
+    pub use super::aligned::AlignedBlockRimIO;
+    #[cfg(feature = "alloc")]
     pub use super::extent::{ExtentRimRead, IoExtent};
     #[cfg(feature = "alloc")]
     pub use super::mem::VecRimIO;
@@ -74,6 +78,8 @@ pub mod prelude {
 }
 
 // Re-export errors and memory backends
+#[cfg(feature = "alloc")]
+pub use aligned::AlignedBlockRimIO;
 #[cfg(feature = "alloc")]
 pub use extent::{ExtentRimRead, IoExtent};
 #[cfg(feature = "alloc")]
