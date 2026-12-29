@@ -8,9 +8,10 @@ use zerocopy::FromBytes;
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(all(feature = "alloc", feature = "deflate"))]
+use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::{
-    boxed::Box,
     string::{String, ToString},
     vec,
     vec::Vec,

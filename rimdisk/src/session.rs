@@ -860,6 +860,97 @@ impl<'a> DiskSession<'a> {
         res
     }
 
+    /// Non-destructively edits an existing archive (`ZIP`, `TAR`, or `ISO9660`) opened in this
+    /// session and streams the rebuilt archive into a separate `dst` backend.
+    ///
+    /// Unlike in-place block filesystem mutations ([`DiskSession::open_vfs_mut`]), the rebuilt
+    /// archive may freely grow or shrink; the source backend is never modified.
+    ///
+    /// Returns the exact logical size in bytes written to `dst`.
+    pub fn edit_archive_to<F>(
+        &mut self,
+        partition: Option<usize>,
+        dst: &mut dyn RimIO,
+        f: F,
+    ) -> DiskResult<u64>
+    where
+        F: FnOnce(&mut dyn FsVfsMut) -> DiskResult<()>,
+    {
+        self.ensure_not_poisoned()?;
+        let (offset, len) = self.resolve_partition_bounds(partition)?;
+        let hint = if self.scan.is_none() {
+            self.hint.as_deref()
+        } else {
+            None
+        };
+
+        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
+        let driver_id = {
+            let mut probe_io = BoundedRimRead::new(&mut img_io, offset, len);
+            self.registry.probe(&mut probe_io, hint)?.identifier()
+        };
+
+        struct ReadOnlySourceAdapter<R>(R);
+        impl<R: RimRead> RimRead for ReadOnlySourceAdapter<R> {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> rimio::RimIOResult {
+                self.0.read_at(offset, buf)
+            }
+            fn total_size(&mut self) -> rimio::RimIOResult<u64> {
+                self.0.total_size()
+            }
+        }
+        impl<R: RimRead> RimWrite for ReadOnlySourceAdapter<R> {
+            fn write_at(&mut self, _: u64, _: &[u8]) -> rimio::RimIOResult {
+                Err(rimio::RimIOError::Unsupported)
+            }
+            fn flush(&mut self) -> rimio::RimIOResult {
+                Ok(())
+            }
+        }
+        impl<R: RimRead> RimIO for ReadOnlySourceAdapter<R> {
+            fn set_offset(&mut self, _: u64) -> u64 {
+                0
+            }
+            fn partition_offset(&self) -> u64 {
+                0
+            }
+        }
+
+        let bounded = ReadOnlySourceAdapter(BoundedRimRead::new(img_io, offset, len));
+        match driver_id {
+            #[cfg(feature = "zip")]
+            "ZIP" => {
+                let mut vfs = rimfs::zip::ZipVfs::open_editable(bounded)?;
+                f(&mut vfs)?;
+                if vfs.mutation_state() != rimfs::core::vfs::MutationState::Ready {
+                    return Err(DiskError::Poisoned);
+                }
+                Ok(vfs.rebuild_to(dst)?)
+            }
+            #[cfg(feature = "tar")]
+            "TAR" => {
+                let mut vfs = rimfs::tar::TarVfs::open_editable(bounded)?;
+                f(&mut vfs)?;
+                if vfs.mutation_state() != rimfs::core::vfs::MutationState::Ready {
+                    return Err(DiskError::Poisoned);
+                }
+                Ok(vfs.rebuild_to(dst)?)
+            }
+            #[cfg(feature = "iso")]
+            "ISO9660" => {
+                let mut vfs = rimfs::iso::IsoVfs::open_editable(bounded)?;
+                f(&mut vfs)?;
+                if vfs.mutation_state() != rimfs::core::vfs::MutationState::Ready {
+                    return Err(DiskError::Poisoned);
+                }
+                Ok(vfs.rebuild_to(dst)?)
+            }
+            _ => Err(DiskError::Unsupported(
+                "edit_archive_to is only supported for ZIP, TAR, and ISO9660 archives",
+            )),
+        }
+    }
+
     /// Runs a strictly read-only integrity check via [`FsRegistry::check`].
     pub fn check_partition(&mut self, partition: Option<usize>) -> DiskResult<VerifyReport> {
         self.ensure_not_poisoned()?;

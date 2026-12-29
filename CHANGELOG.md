@@ -18,7 +18,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 *   **I/O (`rimio`)**: Expose `BoundedRimRead<R>` publicly (`no_std` compatible) alongside `BoundedRimIO<T>` for strictly read-only bounded windows over any `RimRead`.
 *   **Interactive CRUD & Batch Mode Across All Engines**:
     *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch mode (`begin_batch` / `commit_batch` / `abort_batch` with best-effort rollback reporting `AbortOutcome::Clean` vs `Poisoned` when writes have already hit storage), block/cluster/inode/MFT record deallocation, and poison-state safety.
-    *   **TAR / ZIP / ISO 9660**: Streaming create-only `FsVfsMut` batch authoring (`new_mut`).
+    *   **TAR / ZIP / ISO 9660**: Full `FsVfsMut` CRUD on existing archives (`open_editable`, `open_mut_into`, `rebuild_to`) backed by shared `no_std + alloc` `ArchiveMutationState` (`PathIndex::remove_entry` / `rename_subtree`, bounded 16 MiB `PayloadStore` with optional external scratch `RimIO`, read-your-own-writes in `Ready` state, `O(k)` batch undo log, and `InvalidState` read guard during `BatchActive`):
+        *   **ZIP**: Zero-recompression streaming copy of unchanged compressed payloads + Central Directory / ZIP64 rebuild.
+        *   **TAR**: Streaming USTAR / GNU `@LongLink` reconstruction without whole-archive RAM materialization, rejecting unpreservable PAX/sparse/hardlink entries fail-closed.
+        *   **ISO 9660**: Streaming remastering via `IsoLayoutPlan` / `IsoInjector` preserving Joliet, Rock Ridge, and standard El Torito (BIOS/EFI) boot images (without double-wrapping existing FAT EFI images), while failing closed on hybrid MBR/GPT boot layouts.
+    *   **Archive Editing in `rimdisk`**: Add `DiskSession::edit_archive_to()` for non-destructive streaming ZIP/TAR/ISO reconstruction into a separate destination backend, plus `SessionOptions` explicit sector geometry (`with_sector_size`) and `rimpart::validate_sector_size`.
+    *   **Unified `FsVfsMut` Conformance & 32-bit >4 GiB Verification**: Add `rimfs_core::testing::test_vfs_mut_contract_compliance` wired across FAT12/16/32/RimFAT, exFAT, EXT2/4, and NTFS, plus zero-allocation >4 GiB streaming tests verified on 32-bit `i686`.
 *   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
     *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands backed by `rimdisk::DiskSession`.
     *   Add interactive `rim shell` REPL (`parts`, `use`, `info`, `pwd`, `cd`, `ls`, `tree`, `stat`, `cat`, `hexdump`, `get`, `put`, `mkdir`, `rm`, `mv`, `check`) and optional `ratatui` TUI explorer (`rim shell --ui` behind `--features ui`).
@@ -37,7 +42,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 *   **exFAT (`rimfs-exfat`)**: Flush pending valid directory entries preceding deleted (`0x05`) entries during directory scanning in `ExFatResolver` and `ExFatWalker`; flush FAT entries when freeing cluster chains.
 *   **FAT (`rimfs-fat`)**: Disallow unsafe in-place `overwrite: true` during FAT batch mode to prevent freeing old cluster chains before directory publication.
-*   **CLI (`rimcli`)**: Persist `DiskSession` sandbox overlay pages across interactive shell and TUI commands and propagate VFS `Poisoned` state to the session.
+*   **EXT4 (`rimfs-ext`)**: Materialize implicit sparse holes in `inode_extents()` so `open_file().read_at()` returns zeros inside sparse gaps (including >4 GiB sparse files) instead of `OutOfBounds`, and enforce `VfsMutationGuard::ensure_readable()` during `BatchActive` across EXT and NTFS.
+*   **32-bit / WASM32 Safety (`rimfs-exfat`, `rimfs-ext`, `rimdisk`)**: Keep file sizes and streaming export chunk lengths strictly in `u64` (`ExFatEntries::size() -> u64`, `DiskSession::export_logical_to` via `rimio::copy_range`, and `ExtVfs` `u64` inode sizes).
 
 ### Removed
 

@@ -726,3 +726,142 @@ fn streaming_export_and_bounded_read_beyond_4gib_without_huge_allocation() {
     rimio::copy_range(&mut bounded, &mut dst, 0, 0, window_len, &mut scratch).unwrap();
     assert_eq!(&window_out[8192..8200], b"PATCH4G!");
 }
+
+#[test]
+fn disk_session_edit_archive_to_rebuilds_zip_tar_and_iso_and_passes_external_tools() {
+    use rimfs::core::injector::FsTreeInjector;
+    use rimfs::core::resolver::FsNode;
+    use rimio::prelude::SliceRimIO;
+
+    let sample_tree = || {
+        FsNode::new_container(vec![
+            FsNode::new_file("keep.txt", b"unchanged content ".repeat(64)),
+            FsNode::new_file("old.txt", b"old version".to_vec()),
+            FsNode::new_file("drop.txt", b"remove me".to_vec()),
+        ])
+    };
+
+    // Build initial ZIP, TAR, and ISO archives
+    let zip_src = {
+        let mut buf = vec![0u8; 256 * 1024];
+        let meta = rimfs::zip::ZipMeta::new(buf.len() as u64, None).unwrap();
+        let mut io = MemRimIO::new(&mut buf);
+        rimfs::zip::ZipFormatter::new(&mut io, &meta)
+            .format(false)
+            .unwrap();
+        let mut inj = rimfs::zip::ZipInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut sample_tree()).unwrap();
+        inj.flush().unwrap();
+        buf
+    };
+    let tar_src = {
+        let mut buf = vec![0u8; 128 * 1024];
+        let meta = rimfs::tar::TarMeta::new(buf.len() as u64, None).unwrap();
+        let mut io = MemRimIO::new(&mut buf);
+        let mut inj = rimfs::tar::TarInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut sample_tree()).unwrap();
+        inj.flush().unwrap();
+        buf
+    };
+    let iso_src = {
+        let mut buf = vec![0u8; 512 * 1024];
+        let meta = rimfs::iso::IsoMeta {
+            volume_id: "RIM_DISK_ISO".to_string(),
+            total_size: buf.len() as u64,
+            ..rimfs::iso::IsoMeta::default()
+        };
+        let mut io = MemRimIO::new(&mut buf);
+        let mut inj = rimfs::iso::IsoInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut sample_tree()).unwrap();
+        inj.flush().unwrap();
+        buf
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (ext, src_bytes, dst_cap) in [
+        ("zip", zip_src, 256 * 1024usize),
+        ("tar", tar_src, 128 * 1024usize),
+        ("iso", iso_src, 512 * 1024usize),
+    ] {
+        let mut session =
+            DiskSession::from_vec(src_bytes.clone(), SessionMode::ReadOnly, Some(ext.into()))
+                .unwrap();
+
+        let mut out = vec![0u8; dst_cap];
+        let written = {
+            let mut dst_io = MemRimIO::new(&mut out);
+            session
+                .edit_archive_to(None, &mut dst_io, |vfs| {
+                    vfs.create_dir("/added", &FileAttributes::new_dir())?;
+                    let mut new_data = SliceRimIO::new(b"added via rimdisk");
+                    vfs.write_file(
+                        "/added/note.txt",
+                        &mut new_data,
+                        17,
+                        &FileAttributes::new_file(),
+                        false,
+                    )?;
+                    let mut repl = SliceRimIO::new(b"updated content");
+                    vfs.write_file("/old.txt", &mut repl, 15, &FileAttributes::new_file(), true)?;
+                    vfs.remove("/drop.txt")?;
+                    vfs.rename("/keep.txt", "/kept.txt")?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        out.truncate(written as usize);
+
+        // Source session remains completely unmodified
+        assert_eq!(session.read_file(None, "/old.txt").unwrap(), b"old version");
+
+        // Reopen rebuilt archive and verify integrity + contents
+        let mut rebuilt =
+            DiskSession::from_vec(out.clone(), SessionMode::ReadOnly, Some(ext.into())).unwrap();
+        let rep = rebuilt.check_partition(None).unwrap();
+        assert!(!rep.has_error(), "{ext}: checker failed: {rep:?}");
+        assert_eq!(
+            rebuilt.read_file(None, "/added/note.txt").unwrap(),
+            b"added via rimdisk"
+        );
+        assert_eq!(
+            rebuilt.read_file(None, "/old.txt").unwrap(),
+            b"updated content"
+        );
+        assert_eq!(
+            rebuilt.read_file(None, "/kept.txt").unwrap(),
+            b"unchanged content ".repeat(64)
+        );
+        assert!(rebuilt.stat(None, "/drop.txt").is_err());
+
+        // External tool validation when available on host (7z tests ZIP/TAR/ISO; tar tests TAR)
+        let out_path = tmp.path().join(format!("rebuilt.{ext}"));
+        std::fs::write(&out_path, &out).unwrap();
+        if let Ok(status) = std::process::Command::new("7z")
+            .arg("t")
+            .arg(&out_path)
+            .output()
+        {
+            assert!(
+                status.status.success(),
+                "7z t failed for rebuilt.{ext}: {}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        if ext == "tar"
+            && let Ok(output) = std::process::Command::new("tar")
+                .arg("-tf")
+                .arg(&out_path)
+                .output()
+        {
+            assert!(
+                output.status.success(),
+                "tar -tf failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let listing = String::from_utf8_lossy(&output.stdout);
+            assert!(listing.contains("added/note.txt"), "tar listing: {listing}");
+            assert!(listing.contains("kept.txt"), "tar listing: {listing}");
+            assert!(!listing.contains("drop.txt"), "tar listing: {listing}");
+        }
+    }
+}
