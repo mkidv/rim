@@ -674,6 +674,10 @@ fn streaming_export_and_bounded_read_beyond_4gib_without_huge_allocation() {
 
     impl RimWrite for VerifyingSink {
         fn write_at(&mut self, offset: u64, buf: &[u8]) -> RimIOResult {
+            assert!(
+                !buf.is_empty(),
+                "zero-length write stalls streaming progress"
+            );
             assert_eq!(offset, self.expected_offset, "non-contiguous stream write");
             let end = offset + buf.len() as u64;
             let s_start = SENTINEL_OFFSET;
