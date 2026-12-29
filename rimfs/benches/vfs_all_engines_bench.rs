@@ -340,9 +340,112 @@ fn bench_list_100_entries_all_engines(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_archive_rebuild_100_files(c: &mut Criterion) {
+    let mut group = c.benchmark_group("archive_rebuild_100_files");
+    group.throughput(Throughput::Elements(MANY_FILES as u64));
+
+    // ZIP (Deflate: rebuild copies 100 unchanged compressed entries without recompression + adds 1 file)
+    {
+        let mut src = vec![0u8; 256 * 1024];
+        let mut meta = ZipMeta::new(src.len() as u64, None).unwrap();
+        meta.compression_method = rimfs::zip::types::METHOD_DEFLATE;
+        {
+            let mut io = MemRimIO::new(&mut src);
+            ZipFormatter::new(&mut io, &meta).format(false).unwrap();
+            let mut inj = ZipInjector::new(&mut io, &meta).unwrap();
+            inj.inject_tree(&mut build_tree()).unwrap();
+            inj.flush().unwrap();
+        }
+        let mut dst = vec![0u8; 256 * 1024];
+        group.bench_function("ZIP/rebuild_to_no_recompress", |b| {
+            b.iter(|| {
+                let mut src_io = MemRimIO::new(&mut src);
+                let mut vfs = ZipVfs::open_editable(&mut src_io).unwrap();
+                let mut extra = SliceRimIO::new(b"new entry");
+                vfs.write_file(
+                    "/data/extra.txt",
+                    &mut extra,
+                    9,
+                    &FileAttributes::new_file(),
+                    false,
+                )
+                .unwrap();
+                let mut dst_io = MemRimIO::new(&mut dst);
+                vfs.rebuild_to(&mut dst_io).unwrap()
+            });
+        });
+    }
+
+    // TAR (streaming copy of 100 unchanged entries + 1 new file)
+    {
+        let mut src = vec![0u8; 1024 * 1024];
+        let meta = TarMeta::new(src.len() as u64, None).unwrap();
+        {
+            let mut io = MemRimIO::new(&mut src);
+            let mut inj = TarInjector::new(&mut io, &meta).unwrap();
+            inj.inject_tree(&mut build_tree()).unwrap();
+            inj.flush().unwrap();
+        }
+        let mut dst = vec![0u8; 1024 * 1024];
+        group.bench_function("TAR/rebuild_to_streaming", |b| {
+            b.iter(|| {
+                let mut src_io = MemRimIO::new(&mut src);
+                let mut vfs = TarVfs::open_editable(&mut src_io).unwrap();
+                let mut extra = SliceRimIO::new(b"new entry");
+                vfs.write_file(
+                    "/data/extra.txt",
+                    &mut extra,
+                    9,
+                    &FileAttributes::new_file(),
+                    false,
+                )
+                .unwrap();
+                let mut dst_io = MemRimIO::new(&mut dst);
+                vfs.rebuild_to(&mut dst_io).unwrap()
+            });
+        });
+    }
+
+    // ISO 9660 (streaming remastering of 100 unchanged entries + 1 new file)
+    {
+        let mut src = vec![0u8; 2 * 1024 * 1024];
+        let meta = IsoMeta {
+            total_size: src.len() as u64,
+            ..IsoMeta::default()
+        };
+        {
+            let mut io = MemRimIO::new(&mut src);
+            let mut inj = IsoInjector::new(&mut io, &meta).unwrap();
+            inj.inject_tree(&mut build_tree()).unwrap();
+            inj.flush().unwrap();
+        }
+        let mut dst = vec![0u8; 2 * 1024 * 1024];
+        group.bench_function("ISO9660/rebuild_to_remaster", |b| {
+            b.iter(|| {
+                let mut src_io = MemRimIO::new(&mut src);
+                let mut vfs = IsoVfs::open_editable(&mut src_io).unwrap();
+                let mut extra = SliceRimIO::new(b"new entry");
+                vfs.write_file(
+                    "/data/extra.txt",
+                    &mut extra,
+                    9,
+                    &FileAttributes::new_file(),
+                    false,
+                )
+                .unwrap();
+                let mut dst_io = MemRimIO::new(&mut dst);
+                vfs.rebuild_to(&mut dst_io).unwrap()
+            });
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_batch_write_all_engines,
-    bench_list_100_entries_all_engines
+    bench_list_100_entries_all_engines,
+    bench_archive_rebuild_100_files
 );
 criterion_main!(benches);

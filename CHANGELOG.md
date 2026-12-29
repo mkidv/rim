@@ -27,7 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 *   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
     *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands backed by `rimdisk::DiskSession`.
     *   Add interactive `rim shell` REPL (`parts`, `use`, `info`, `pwd`, `cd`, `ls`, `tree`, `stat`, `cat`, `hexdump`, `get`, `put`, `mkdir`, `rm`, `mv`, `check`) and optional `ratatui` TUI explorer (`rim shell --ui` behind `--features ui`).
-*   **Benchmarks**: Add multi-engine VFS vs Resolver Criterion benchmark suite (`rimfs/benches/vfs_bench.rs`).
+*   **Benchmarks**: Add multi-engine VFS & archive rebuild Criterion benchmark suite (`rimfs/benches/vfs_all_engines_bench.rs`).
 
 ### Changed
 
