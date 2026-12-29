@@ -98,7 +98,7 @@ pub fn list_physical_drives() -> Result<Vec<PhysicalDriveInfo>> {
 ///
 /// Automatically enforces system-disk write protection, aligns all I/O to the drive's logical
 /// sector size via [`AlignedBlockRimIO`], holds any OS volume locks until drop, and notifies
-/// the OS to refresh its partition table on `flush()` / `Drop`.
+/// the OS to refresh its partition table on `Drop`.
 pub struct RawDeviceRimIO {
     io: AlignedBlockRimIO<FileRimIO>,
     info: PhysicalDriveInfo,
