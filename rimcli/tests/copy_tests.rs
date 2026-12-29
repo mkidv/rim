@@ -523,3 +523,135 @@ fn test_container_copy_vhd_and_vmdk() {
         b"QCOW2 container write payload"
     );
 }
+
+#[test]
+fn test_cli_copy_into_existing_zip_tar_and_iso_archives() {
+    use rimfs::core::injector::FsTreeInjector;
+    use rimfs::core::resolver::FsNode;
+    use rimfs::core::resolver::attr::FileAttributes;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let host_src = tmp.path().join("host_in");
+    fs::create_dir_all(&host_src).unwrap();
+    fs::write(host_src.join("added.txt"), b"from cli copy").unwrap();
+    fs::write(host_src.join("existing.txt"), b"replaced via cli").unwrap();
+
+    let init_tree = || {
+        FsNode::new_container(vec![
+            FsNode::new_file("keep.txt", b"untouched".to_vec()),
+            FsNode::new_file("existing.txt", b"old value".to_vec()),
+        ])
+    };
+
+    let zip_path = tmp.path().join("test.zip");
+    {
+        let mut buf = vec![0u8; 64 * 1024];
+        let meta = rimfs::zip::ZipMeta::new(buf.len() as u64, None).unwrap();
+        let mut io = MemRimIO::new(&mut buf);
+        rimfs::zip::ZipFormatter::new(&mut io, &meta)
+            .format(false)
+            .unwrap();
+        let mut inj = rimfs::zip::ZipInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut init_tree()).unwrap();
+        inj.flush().unwrap();
+        fs::write(&zip_path, &buf).unwrap();
+    }
+
+    let tar_path = tmp.path().join("test.tar");
+    {
+        let mut buf = vec![0u8; 64 * 1024];
+        let meta = rimfs::tar::TarMeta::new(buf.len() as u64, None).unwrap();
+        let mut io = MemRimIO::new(&mut buf);
+        let mut inj = rimfs::tar::TarInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut init_tree()).unwrap();
+        inj.flush().unwrap();
+        fs::write(&tar_path, &buf).unwrap();
+    }
+
+    let iso_path = tmp.path().join("test.iso");
+    {
+        let mut buf = vec![0u8; 256 * 1024];
+        let meta = rimfs::iso::IsoMeta {
+            volume_id: "CLI_ISO".to_string(),
+            total_size: buf.len() as u64,
+            ..rimfs::iso::IsoMeta::default()
+        };
+        let mut io = MemRimIO::new(&mut buf);
+        let mut inj = rimfs::iso::IsoInjector::new(&mut io, &meta).unwrap();
+        inj.inject_tree(&mut init_tree()).unwrap();
+        inj.flush().unwrap();
+        fs::write(&iso_path, &buf).unwrap();
+    }
+
+    for archive_path in [&zip_path, &tar_path, &iso_path] {
+        // 1. Dry-run leaves archive untouched
+        rimcli::commands::copy::run(
+            host_src.to_str().unwrap().to_string(),
+            format!("{}:/", archive_path.display()),
+            "/*".to_string(),
+            "preserve-basic".to_string(),
+            "warn".to_string(),
+            Some("replace".to_string()),
+            true,
+            false,
+            0,
+            true,
+        )
+        .unwrap();
+        {
+            let mut s =
+                rimdisk::DiskSession::open(archive_path, rimdisk::SessionMode::ReadOnly).unwrap();
+            assert_eq!(s.read_file(None, "/existing.txt").unwrap(), b"old value");
+            assert!(s.stat(None, "/added.txt").is_err());
+        }
+
+        // 2. Real copy with --overwrite replace updates the archive atomically
+        rimcli::commands::copy::run(
+            host_src.to_str().unwrap().to_string(),
+            format!("{}:/", archive_path.display()),
+            "/*".to_string(),
+            "preserve-basic".to_string(),
+            "warn".to_string(),
+            Some("replace".to_string()),
+            false,
+            false,
+            0,
+            true,
+        )
+        .unwrap();
+        {
+            let mut s =
+                rimdisk::DiskSession::open(archive_path, rimdisk::SessionMode::ReadOnly).unwrap();
+            let rep = s.check_partition(None).unwrap();
+            assert!(
+                !rep.has_error(),
+                "checker failed for {}: {rep:?}",
+                archive_path.display()
+            );
+            assert_eq!(s.read_file(None, "/keep.txt").unwrap(), b"untouched");
+            assert_eq!(s.read_file(None, "/added.txt").unwrap(), b"from cli copy");
+            assert_eq!(
+                s.read_file(None, "/existing.txt").unwrap(),
+                b"replaced via cli"
+            );
+        }
+
+        // 3. DiskSession::edit_archive_file (used by rim shell) also supports mkdir + rm + mv
+        {
+            let mut s =
+                rimdisk::DiskSession::open(archive_path, rimdisk::SessionMode::ReadWrite).unwrap();
+            s.edit_archive_file(|vfs| {
+                vfs.create_dir("/shell_dir", &FileAttributes::new_dir())?;
+                vfs.rename("/keep.txt", "/shell_dir/kept.txt")?;
+                vfs.remove("/added.txt")?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                s.read_file(None, "/shell_dir/kept.txt").unwrap(),
+                b"untouched"
+            );
+            assert!(s.stat(None, "/added.txt").is_err());
+        }
+    }
+}

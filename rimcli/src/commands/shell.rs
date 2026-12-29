@@ -368,7 +368,7 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                     let mut buf = [0u8; 65536];
                     let mut off = 0u64;
                     while off < total {
-                        let chunk = ((total - off) as usize).min(buf.len());
+                        let chunk = (total - off).min(buf.len() as u64) as usize;
                         reader.read_at(off, &mut buf[..chunk])?;
                         out.write_all(&buf[..chunk])?;
                         off += chunk as u64;
@@ -392,7 +392,7 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                 let file = File::open(host_src)?;
                 let size = file.metadata()?.len();
                 let mut reader = ReadOnlyFileRimIO::from_file(file)?;
-                session.with_vfs_mut(active_part, |vfs| {
+                mutate_active(&mut session, active_part, |vfs| {
                     vfs.write_file(
                         &dst_path,
                         &mut reader,
@@ -400,10 +400,9 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                         &FileAttributes::new_file(),
                         true,
                     )?;
-                    vfs.sync()?;
-                    println!("Wrote {} ({}) -> {dst_path}", host_src, pretty_bytes(size));
                     Ok(())
                 })?;
+                println!("Wrote {} ({}) -> {dst_path}", host_src, pretty_bytes(size));
                 Ok(false)
             }
             "mkdir" => {
@@ -411,7 +410,10 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: mkdir <dir>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.create_dir(active_part, &path, &FileAttributes::new_dir())?;
+                mutate_active(&mut session, active_part, |vfs| {
+                    vfs.create_dir(&path, &FileAttributes::new_dir())?;
+                    Ok(())
+                })?;
                 println!("Created directory {path}");
                 Ok(false)
             }
@@ -420,7 +422,10 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                     .first()
                     .ok_or_else(|| anyhow::anyhow!("Usage: rm <path>"))?;
                 let path = resolve_shell_path(&cwd, target);
-                session.remove(active_part, &path)?;
+                mutate_active(&mut session, active_part, |vfs| {
+                    vfs.remove(&path)?;
+                    Ok(())
+                })?;
                 println!("Removed {path}");
                 Ok(false)
             }
@@ -433,7 +438,10 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
                     .ok_or_else(|| anyhow::anyhow!("Usage: mv <from> <to>"))?;
                 let from_p = resolve_shell_path(&cwd, from);
                 let to_p = resolve_shell_path(&cwd, to);
-                session.rename(active_part, &from_p, &to_p)?;
+                mutate_active(&mut session, active_part, |vfs| {
+                    vfs.rename(&from_p, &to_p)?;
+                    Ok(())
+                })?;
                 println!("Moved {from_p} -> {to_p}");
                 Ok(false)
             }
@@ -462,4 +470,27 @@ fn run_repl(mut session: DiskSession<'_>, initial_partition: Option<usize>) -> a
     }
 
     Ok(())
+}
+
+fn mutate_active<F>(
+    session: &mut DiskSession<'_>,
+    active_part: Option<usize>,
+    f: F,
+) -> rimdisk::DiskResult<()>
+where
+    F: FnOnce(&mut dyn rimfs::core::vfs::FsVfsMut) -> rimdisk::DiskResult<()>,
+{
+    if !session.is_partitioned()
+        && session.mode() == SessionMode::ReadWrite
+        && session.is_archive(active_part)
+    {
+        session.edit_archive_file(f)?;
+        Ok(())
+    } else {
+        session.with_vfs_mut(active_part, |vfs| {
+            f(vfs)?;
+            vfs.sync()?;
+            Ok(())
+        })
+    }
 }

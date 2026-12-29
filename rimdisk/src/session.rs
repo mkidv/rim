@@ -951,6 +951,103 @@ impl<'a> DiskSession<'a> {
         }
     }
 
+    /// Returns `true` if the selected partition/volume is an editable archive format
+    /// (`ZIP`, `TAR`, or `ISO9660`).
+    pub fn is_archive(&mut self, partition: Option<usize>) -> bool {
+        let Ok((offset, len)) = self.resolve_partition_bounds(partition) else {
+            return false;
+        };
+        let hint = if self.scan.is_none() {
+            self.hint.as_deref()
+        } else {
+            None
+        };
+        let Ok(mut img_io) = open_image_read_io(self.backend.as_read_mut()) else {
+            return false;
+        };
+        let mut probe_io = BoundedRimRead::new(&mut img_io, offset, len);
+        matches!(
+            self.registry
+                .probe(&mut probe_io, hint)
+                .map(|d| d.identifier()),
+            Ok("ZIP" | "TAR" | "ISO9660")
+        )
+    }
+
+    /// Non-destructively edits an unpartitioned host archive file (`ZIP`, `TAR`, or `ISO9660`)
+    /// opened via [`DiskSession::open`] in [`SessionMode::ReadWrite`].
+    ///
+    /// Rebuilds the archive into a sibling temporary file (`<path>.rim.tmp`), truncates it to the
+    /// exact logical size, syncs it to disk, atomically replaces the target file, and reopens the
+    /// session backend. On any error the temporary file is removed and the original file remains
+    /// untouched.
+    #[cfg(feature = "std")]
+    pub fn edit_archive_file<F>(&mut self, f: F) -> DiskResult<u64>
+    where
+        F: FnOnce(&mut dyn FsVfsMut) -> DiskResult<()>,
+    {
+        self.ensure_not_poisoned()?;
+        if self.mode != SessionMode::ReadWrite {
+            return Err(DiskError::ReadOnly);
+        }
+        if self.scan.is_some() {
+            return Err(DiskError::Unsupported(
+                "edit_archive_file only supports unpartitioned archive files",
+            ));
+        }
+        let target_path = self.path.clone().ok_or(DiskError::Unsupported(
+            "edit_archive_file requires a host file session opened via DiskSession::open",
+        ))?;
+
+        let mut tmp_name = target_path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        tmp_name.push(".rim.tmp");
+        let tmp_path = target_path.with_file_name(tmp_name);
+
+        let rebuild_res = (|| -> DiskResult<u64> {
+            let mut tmp_file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            let written = {
+                let mut tmp_io = rimio::prelude::StdRimIO::new(&mut tmp_file);
+                self.edit_archive_to(None, &mut tmp_io, f)?
+            };
+            tmp_file.set_len(written)?;
+            tmp_file.sync_all()?;
+            Ok(written)
+        })();
+
+        let written = match rebuild_res {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+
+        // Release the open file handle before replacing the target file (required on Windows).
+        self.backend = SessionBackend::Memory(OwnedMemRimIO::new(Vec::new()));
+        if let Err(err) = std::fs::rename(&tmp_path, &target_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            self.poisoned = true;
+            return Err(DiskError::from(err));
+        }
+
+        let reopened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&target_path)?;
+        self.backend = SessionBackend::ReadWrite(Box::new(FileRimIO::new(reopened)));
+        self.backing_size = written;
+        self.logical_len = written;
+        Ok(written)
+    }
+
     /// Runs a strictly read-only integrity check via [`FsRegistry::check`].
     pub fn check_partition(&mut self, partition: Option<usize>) -> DiskResult<VerifyReport> {
         self.ensure_not_poisoned()?;

@@ -358,6 +358,82 @@ fn dispatch_destination(
         );
     }
 
+    // Support non-destructive archive editing (ZIP, TAR, ISO 9660) via DiskSession::edit_archive_file
+    if dst_endpoint.partition.is_none()
+        && let Ok(mut session) = rimdisk::DiskSession::open(
+            &dst_endpoint.host_path,
+            if is_dry_run {
+                rimdisk::SessionMode::ReadOnly
+            } else {
+                rimdisk::SessionMode::ReadWrite
+            },
+        )
+        && !session.is_partitioned()
+        && session.is_archive(None)
+    {
+        let mut copy_report = None;
+        let mut copy_err: Option<anyhow::Error> = None;
+        let run_copy = |dst_vfs: &mut dyn rimfs::core::vfs::FsVfsMut| -> rimdisk::DiskResult<()> {
+            match copy_vfs(
+                src_vfs,
+                dst_vfs,
+                src_path,
+                &dst_endpoint.internal_path,
+                options,
+                progress,
+            ) {
+                Ok(rep) => {
+                    copy_report = Some(rep);
+                    Ok(())
+                }
+                Err(e) => {
+                    copy_err = Some(anyhow::anyhow!("{e}"));
+                    Err(rimdisk::DiskError::Unsupported("archive copy failed"))
+                }
+            }
+        };
+        let res = if is_dry_run {
+            struct DiscardRimIO {
+                len: u64,
+            }
+            impl rimio::RimRead for DiscardRimIO {
+                fn read_at(&mut self, _: u64, buf: &mut [u8]) -> rimio::RimIOResult {
+                    buf.fill(0);
+                    Ok(())
+                }
+                fn total_size(&mut self) -> rimio::RimIOResult<u64> {
+                    Ok(self.len)
+                }
+            }
+            impl rimio::RimWrite for DiscardRimIO {
+                fn write_at(&mut self, offset: u64, data: &[u8]) -> rimio::RimIOResult {
+                    self.len = self.len.max(offset.saturating_add(data.len() as u64));
+                    Ok(())
+                }
+                fn flush(&mut self) -> rimio::RimIOResult {
+                    Ok(())
+                }
+            }
+            impl RimIO for DiscardRimIO {
+                fn set_offset(&mut self, _: u64) -> u64 {
+                    0
+                }
+                fn partition_offset(&self) -> u64 {
+                    0
+                }
+            }
+            let mut discard = DiscardRimIO { len: 0 };
+            session.edit_archive_to(None, &mut discard, |dst_vfs| run_copy(dst_vfs))
+        } else {
+            session.edit_archive_file(|dst_vfs| run_copy(dst_vfs))
+        };
+        if let Some(err) = copy_err {
+            return Err(err);
+        }
+        res.map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok((copy_report.unwrap_or_default(), None));
+    }
+
     let mut file = OpenOptions::new()
         .read(true)
         .write(!is_dry_run)
