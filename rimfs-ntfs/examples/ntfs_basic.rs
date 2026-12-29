@@ -50,13 +50,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut resolve_io = IOCounter::with_align(check_io.into_inner(), align);
     let t = Instant::now();
-    let mut resolver = NtfsResolver::new(&mut resolve_io, &meta);
-    assert_eq!(resolver.read_file("hello.txt")?, b"hello from NTFS\n");
-    assert_eq!(
-        resolver.read_file("docs/manual.txt")?,
-        b"user manual content\n"
-    );
-    assert_eq!(resolver.read_file("docs/sub/nested.txt")?, b"deep nested\n");
+    let mut vfs = NtfsVfs::new(&mut resolve_io, meta.clone());
+    assert_eq!(vfs.read_file("hello.txt")?, b"hello from NTFS\n");
+    assert_eq!(vfs.read_file("docs/manual.txt")?, b"user manual content\n");
+    assert_eq!(vfs.read_file("docs/sub/nested.txt")?, b"deep nested\n");
     let resolve = (t.elapsed(), resolve_io.snapshot());
 
     println!("NTFS example completed in {:?}", total.elapsed());

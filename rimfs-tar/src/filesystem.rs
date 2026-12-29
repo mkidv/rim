@@ -6,8 +6,8 @@ use crate::checker::TarChecker;
 use crate::formatter::TarFormatter;
 use crate::injector::TarInjector;
 use crate::meta::TarMeta;
-use crate::resolver::TarResolver;
 use crate::types::TarHandle;
+use crate::vfs::TarVfs;
 use rimfs_core::FsInjectorResult;
 use rimfs_core::filesystem::FsFilesystem;
 use rimio::RimIO;
@@ -22,7 +22,7 @@ impl<'a> FsFilesystem<'a> for Tar {
     type Formatter = TarFormatter<'a, dyn RimIO + 'a>;
     type Injector = TarInjector<'a, dyn RimIO + 'a>;
     type Checker = TarChecker<'a, dyn RimIO + 'a>;
-    type Resolver = TarResolver<'a, dyn RimIO + 'a>;
+    type Vfs = TarVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         TarFormatter::new(io, meta)
@@ -39,8 +39,8 @@ impl<'a> FsFilesystem<'a> for Tar {
         TarChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        TarResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        TarVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

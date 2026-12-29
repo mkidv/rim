@@ -1,6 +1,6 @@
-# Storage Synthesis & Transfer Engine (`rimgen`, `rimcli`, `rimhost`)
+# Storage Synthesis, Disk Sessions & Transfer Engine (`rimgen`, `rimdisk`, `rimcli`, `rimhost`)
 
-This document details the high-level orchestration components of RIM: the declarative synthesis engine ([`rimgen`](../rimgen)), the universal rootless transfer engine (`rim copy` in [`rimcli`](../rimcli)), and the host operating system integration layer ([`rimhost`](../rimhost)).
+This document details the high-level orchestration components of RIM: the declarative synthesis engine ([`rimgen`](../rimgen)), the portable session & sandbox crate ([`rimdisk`](../rimdisk)), the universal rootless transfer & shell CLI ([`rimcli`](../rimcli)), and the host operating system integration layer ([`rimhost`](../rimhost)).
 
 ---
 
@@ -83,7 +83,37 @@ Synthesis is executed by [`rimgen::build_on_io`](../rimgen/src/builder/mod.rs) u
 
 ---
 
-## 2. Rootless Logical Transfer Engine (`rim copy`)
+## 2. Portable Disk Session & Sandbox Architecture (`rimdisk`)
+
+[`rimdisk`](../rimdisk) provides `DiskSession<'a>`, a `no_std + alloc` session facade that coordinates `rimimg` container decapsulation, `rimpart` partition scanning, and `rimfs` VFS lifecycle management across host CLIs, WebAssembly, and UEFI firmware.
+
+### 2.1 Session Modes & Bounded Sandbox (`SessionMode`, `SessionOptions`)
+
+| Mode | Underlying Storage | Mutation Behavior |
+|---|---|---|
+| `SessionMode::ReadOnly` | `&mut dyn RimRead` (or owned `FileRimIO` / `Vec`) | Read-only probing, `open_vfs_read()`, and `check_partition()`; all writes rejected. |
+| `SessionMode::ReadWrite` | `&mut dyn RimIO` (or owned RW file / `Vec`) | Direct in-place `FsVfsMut` mutations on block filesystems; atomic `.rim.tmp` rebuild via `edit_archive_file()` on archives. |
+| `SessionMode::Sandbox` | `BorrowedOverlayRimIO` over base backend | All writes stay in an ephemeral sparse memory page table; the underlying file/buffer is never modified. |
+
+`SessionOptions` controls geometry and safety limits before opening:
+- **`with_sector_size(bytes)`**: Explicitly sets logical sector size (`512`, `1024`, `2048`, or `4096` — validated via `rimpart::validate_sector_size`). Essential for `4Kn` MBR images or UEFI `EFI_BLOCK_IO_PROTOCOL` media where auto-detection would otherwise be ambiguous. Preserved even on unpartitioned raw volumes.
+- **`with_sandbox_limit(max_bytes)`**: Caps total dirty RAM consumed by `SessionMode::Sandbox`. Exceeding the budget fails closed without corrupting the base image.
+
+### 2.2 Fail-Closed Safety & Lifecycle Guarantees
+
+- **Corrupted Partition Tables**: `DiskSession` distinguishes clean unpartitioned raw volumes from corrupted MBR/GPT tables and refuses to silently fall back to raw probing when a corrupt partition table is detected.
+- **Poison & Abandoned-Batch Propagation**: `open_vfs_mut()` returns a `MountedVfsMut` guard. If a mutation poisons the VFS or the caller drops the handle while a batch is still `BatchActive`, `MountedVfsMut::drop` marks the entire `DiskSession` as poisoned (`DiskError::Poisoned`), and `with_vfs_mut()` checks the post-drop session state before returning `Ok`.
+- **Recursive Nesting**: Because `DiskSession<'a>` borrows any `RimRead` / `RimIO` for lifetime `'a`, callers can open an inner `.vhd`, `.qcow2`, `.img`, or `.iso` directly from `outer_vfs.open_file("/nested.vhd")?`.
+- **Logical Export vs. Container Recovery**:
+  - `export_logical_to(&mut writer)` / `export_logical_bytes()`: streams the logical disk bytes (including sandbox edits) via `rimio::copy_range` (safe for >4 GiB on 32-bit targets).
+  - `into_container_bytes()`: recovers the original container buffer (documented as raw container bytes, not merged with sandbox edits).
+- **Non-Destructive Archive Editing**:
+  - `edit_archive_to(partition, dst, f)`: opens `ZIP`, `TAR`, or `ISO 9660` via `open_editable()`, executes `f(&mut dyn FsVfsMut)`, and streams the rebuilt archive to `dst`.
+  - `edit_archive_file(f)` (`std`): rebuilds into `<path>.rim.tmp`, truncates to exact logical length, calls `sync_all()`, releases the open OS handle, atomically replaces the target via `rename`, and reopens the session.
+
+---
+
+## 3. Rootless Logical Transfer & Interactive Shell (`rim copy`, `rim shell`)
 
 The `rim copy` engine in [`rimcli`](../rimcli) provides universal, rootless logical transfers between host filesystems and disk image partitions (or between two disk images) without kernel drivers or mounting.
 
@@ -112,7 +142,7 @@ graph LR
     STREAM --> DST_IMG
 ```
 
-### 2.1 Universal Path Addressing
+### 3.1 Universal Path Addressing
 
 `rim copy` introduces strict, deterministic 1-based partition syntax:
 
@@ -127,14 +157,13 @@ rim copy disk.qcow2:2:/etc/nginx/nginx.conf ./nginx.conf
 rim copy linux.img:2:/data/file.db windows.vhd:1:/data/file.db
 ```
 
-### 2.2 In-Memory Simulation (`--dry-run`)
+### 3.2 In-Memory Simulation (`--dry-run`) & Archive Destinations
 
-When `--dry-run` is specified, `rim copy` wraps the destination partition in an [`OverlayRimIO`](../rimio/src/sparse.rs):
-- All metadata lookups, directory allocations, cluster reservations, and inode modifications are executed in ephemeral in-memory sparse pages.
-- Validates that sufficient free space exists, verifies path traversals, and reports exact allocation metrics.
-- Discards the overlay upon completion, guaranteeing that **zero bytes are written to the target disk image**.
+When `--dry-run` is specified:
+- For **block filesystems** (`FAT`, `exFAT`, `EXT2/3/4`, `NTFS`), `rim copy` uses `DryRunVfs` / `SessionMode::Sandbox` (`BorrowedOverlayRimIO`), validating paths, case collisions, and free space with **zero writes to the target image**.
+- For **archive destinations** (`ZIP`, `TAR`, `ISO 9660`), `rim copy --dry-run` executes `edit_archive_to` against a zero-allocation `DiscardRimIO` sink, and real runs execute `edit_archive_file` with atomic sibling `.rim.tmp` replacement.
 
-### 2.3 Cross-Filesystem Semantic Translation
+### 3.3 Cross-Filesystem Semantic Translation
 
 Different filesystems enforce incompatible metadata models. `rim copy` bridges these semantics automatically:
 
@@ -148,7 +177,7 @@ Different filesystems enforce incompatible metadata models. `rim copy` bridges t
 
 ---
 
-## 3. Host System Interoperability (`rimhost`)
+## 4. Host System Interoperability (`rimhost`)
 
 While RIM operates 100% rootless in userspace by default, [`rimhost`](../rimhost) provides native command generation when host-native mounting or OS-level device integration is explicitly requested.
 

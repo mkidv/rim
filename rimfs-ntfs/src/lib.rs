@@ -22,12 +22,12 @@ mod formatter;
 mod injector;
 mod meta;
 mod mft;
-mod resolver;
 #[cfg(test)]
 mod tests;
 pub mod types;
 pub mod upcase;
 pub(crate) mod utils;
+pub mod vfs;
 pub mod view;
 
 pub use utils::apply_usa_fixup;
@@ -41,7 +41,7 @@ pub mod traits {
     pub use super::injector::NtfsInjector;
     pub use super::meta::NtfsMeta;
     pub use super::mft::{MftAllocator, MftHandle};
-    pub use super::resolver::NtfsResolver;
+    pub use super::vfs::{NtfsFsDriver, NtfsVfs};
 }
 
 pub mod prelude {
@@ -52,7 +52,7 @@ pub mod prelude {
     pub use super::view::mft_view::*;
     pub use super::view::runlist::*;
     #[cfg(feature = "std")]
-    pub use rimfs_core::StdResolver;
+    pub use rimfs_core::StdVfs;
     pub use rimfs_core::errors::*;
     pub use rimfs_core::traits::*;
     pub use rimio::prelude::*;
@@ -60,5 +60,5 @@ pub mod prelude {
 
 pub use prelude::*;
 #[cfg(feature = "std")]
-pub use rimfs_core::StdResolver;
+pub use rimfs_core::StdVfs;
 pub use rimfs_core::utils::{path_utils::*, volume::*};

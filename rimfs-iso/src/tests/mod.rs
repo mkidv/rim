@@ -2,18 +2,19 @@ pub mod conformance;
 pub mod spec_compliance;
 
 use super::*;
-#[cfg(feature = "std")]
-use rimfs_core::StdResolver;
+use crate::vfs::IsoVfs;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::formatter::FsFormatter;
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::FsTreeResolver;
 use rimfs_core::resolver::attr::FileAttributes;
 use rimfs_core::resolver::node::FsNode;
 use rimfs_core::testing::{
     ExpectedFile, ExpectedLink, assert_exists, assert_files, assert_has_error, assert_no_findings,
     assert_symlinks, file, file_with_attr,
 };
+use rimfs_core::vfs::FsVfs;
+#[cfg(feature = "std")]
+use rimfs_core::vfs::StdVfs;
 use rimio::{MemRimIO, RimRead, RimWrite, SliceRimIO};
 
 #[test]
@@ -60,9 +61,9 @@ fn test_iso_files_dirs_and_joliet_rockridge() {
     let report = checker.check_all().unwrap();
     assert_no_findings(&report);
 
-    let mut resolver = IsoResolver::new(&mut io, &meta);
+    let mut vfs = IsoVfs::new(&mut io, meta.clone());
     assert_exists(
-        &mut resolver,
+        &mut vfs,
         &[
             "hello.txt",
             "docs",
@@ -71,7 +72,7 @@ fn test_iso_files_dirs_and_joliet_rockridge() {
         ],
     );
     assert_files(
-        &mut resolver,
+        &mut vfs,
         &[
             ExpectedFile {
                 path: "hello.txt",
@@ -84,14 +85,14 @@ fn test_iso_files_dirs_and_joliet_rockridge() {
         ],
     );
     assert_symlinks(
-        &mut resolver,
+        &mut vfs,
         &[ExpectedLink {
             path: "link_to_hello",
             target: "hello.txt",
         }],
     );
 
-    let attr = resolver.read_attributes("hello.txt").unwrap();
+    let attr = vfs.stat("hello.txt").unwrap().attr;
     assert_eq!(attr.mode, Some(0o100755));
     assert_eq!(attr.uid, Some(1001));
     assert_eq!(attr.gid, Some(1001));
@@ -99,7 +100,7 @@ fn test_iso_files_dirs_and_joliet_rockridge() {
 
 #[cfg(feature = "std")]
 #[test]
-fn test_iso_streaming_inject_from_std_resolver() {
+fn test_iso_streaming_inject_from_std_vfs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     std::fs::create_dir(root.join("docs")).unwrap();
@@ -109,12 +110,12 @@ fn test_iso_streaming_inject_from_std_resolver() {
     let meta = IsoMeta::default();
     let mut disk_buf = alloc::vec![0u8; 200 * ISO_SECTOR_SIZE];
     let mut io = MemRimIO::new(&mut disk_buf);
-    let mut resolver = StdResolver::new();
+    let mut std_vfs = StdVfs::new();
     let source = format!("{}/*", root.display());
 
     let mut injector = IsoInjector::new(&mut io, &meta).unwrap();
     let counts = injector
-        .inject_tree_from_resolver(&mut resolver, &source)
+        .inject_tree_from_vfs(&mut std_vfs, &source)
         .unwrap();
 
     assert_eq!(counts.dirs, 1);
@@ -125,7 +126,7 @@ fn test_iso_streaming_inject_from_std_resolver() {
     let report = checker.check_all().unwrap();
     assert_no_findings(&report);
 
-    let mut iso = IsoResolver::new(&mut io, &meta);
+    let mut iso = IsoVfs::new(&mut io, meta.clone());
     assert_exists(&mut iso, &["hello.txt", "docs", "docs/notes.txt"]);
     assert_files(
         &mut iso,
@@ -161,16 +162,16 @@ fn test_iso_el_torito_efi_boot() {
     let report = checker.check_all().unwrap();
     assert_no_findings(&report);
 
-    let mut resolver = IsoResolver::new(&mut io, &meta);
+    let mut vfs = IsoVfs::new(&mut io, meta.clone());
     assert_files(
-        &mut resolver,
+        &mut vfs,
         &[ExpectedFile {
             path: "readme.txt",
             bytes: b"Bootable ISO Image",
         }],
     );
 
-    let mut efi_image_reader = resolver
+    let mut efi_image_reader = vfs
         .open_el_torito_efi_image()
         .unwrap()
         .expect("EFI image expected");
@@ -249,20 +250,20 @@ fn test_nested_lazy_iso_in_iso() {
         total_reads,
     );
 
-    let mut parent_resolver = IsoResolver::new(&mut counting_io, &parent_meta);
-    assert!(parent_resolver.exists("ISOS/nested.iso"));
+    let mut parent_vfs = IsoVfs::new(&mut counting_io, parent_meta);
+    assert!(parent_vfs.exists("ISOS/nested.iso"));
 
     let bytes_before_open = total_bytes.load(Ordering::SeqCst);
-    let mut nested_file = parent_resolver.open_file("ISOS/nested.iso").unwrap();
+    let mut nested_file = parent_vfs.open_file("ISOS/nested.iso").unwrap();
     assert_eq!(nested_file.total_size().unwrap(), child_buf.len() as u64);
 
     // Opening nested.iso must not eagerly read the 200 KiB payload.
     assert_eq!(total_bytes.load(Ordering::SeqCst), bytes_before_open);
 
-    let mut child_resolver = IsoResolver::new(&mut *nested_file, &child_meta);
-    assert!(child_resolver.exists("greeting.txt"));
+    let mut child_vfs = IsoVfs::new(&mut *nested_file, child_meta);
+    assert!(child_vfs.exists("greeting.txt"));
 
-    let mut greeting_stream = child_resolver.open_file("greeting.txt").unwrap();
+    let mut greeting_stream = child_vfs.open_file("greeting.txt").unwrap();
     assert_eq!(greeting_stream.total_size().unwrap(), 27);
 
     let mut greeting_buf = [0u8; 27];
@@ -273,13 +274,52 @@ fn test_nested_lazy_iso_in_iso() {
 }
 
 #[test]
+fn test_iso_vfs_open_is_lazy_and_only_reads_pvd() {
+    let meta = IsoMeta::default();
+    let mut disk_buf = alloc::vec![0u8; 100 * ISO_SECTOR_SIZE];
+    let mut io = MemRimIO::new(&mut disk_buf);
+    let mut tree = FsNode::new_container(alloc::vec![
+        file("hello.txt", b"Hello lazy open!"),
+        FsNode::Dir {
+            name: "subdir".into(),
+            attr: FileAttributes::new_dir(),
+            children: alloc::vec![file("nested.txt", b"Nested content")],
+        },
+    ]);
+    IsoInjector::new(&mut io, &meta)
+        .unwrap()
+        .inject_tree(&mut tree)
+        .unwrap();
+
+    let total_bytes = Arc::new(AtomicUsize::new(0));
+    let total_reads = Arc::new(AtomicUsize::new(0));
+    let counting_io = CountingRimIO::new(
+        SliceRimIO::new(&disk_buf),
+        total_bytes.clone(),
+        total_reads.clone(),
+    );
+
+    // IsoVfs::open() should only validate the PVD (1 sector = 2048 bytes) without indexing directories.
+    let mut vfs = IsoVfs::open(counting_io).unwrap();
+    assert_eq!(total_bytes.load(Ordering::SeqCst), ISO_SECTOR_SIZE);
+    assert_eq!(total_reads.load(Ordering::SeqCst), 1);
+
+    // First lookup triggers on-demand indexing and serves the file.
+    assert_eq!(
+        vfs.read_file("subdir/nested.txt").unwrap(),
+        b"Nested content"
+    );
+    assert!(total_bytes.load(Ordering::SeqCst) > ISO_SECTOR_SIZE);
+}
+
+#[test]
 fn test_iso_fallible_try_new_and_unsupported_incremental_mutation() {
     let meta = IsoMeta::default();
     let mut empty_buf = [0u8; 100 * ISO_SECTOR_SIZE];
     let mut io = MemRimIO::new(&mut empty_buf);
 
-    // try_new should fail on an unformatted ISO image
-    let res = IsoResolver::try_new(&mut io, &meta);
+    // open should fail on an unformatted ISO image
+    let res = IsoVfs::open(&mut io);
     assert!(res.is_err());
 
     // write_file / write_dir / set_root_context must return Unsupported

@@ -19,9 +19,9 @@ use uefi::println;
 use uefi::proto::media::block::BlockIO;
 
 #[cfg(all(target_os = "uefi", feature = "dangerous-uefi-write"))]
-use rimfs::core::resolver::FsTreeResolver;
+use rimfs::core::vfs::FsVfs;
 #[cfg(all(target_os = "uefi", feature = "dangerous-uefi-write"))]
-use rimfs::tar::{TarMeta, TarResolver};
+use rimfs::tar::{TarMeta, TarVfs};
 #[cfg(all(target_os = "uefi", feature = "dangerous-uefi-write"))]
 use rimgen::builder::build_on_io_with_events;
 #[cfg(all(target_os = "uefi", feature = "dangerous-uefi-write"))]
@@ -132,12 +132,10 @@ fn main() -> Status {
         let mut guid_gen = SeededGuidGenerator::new(ALPINE_SEED);
         let mut layout = Layout::new(guid_gen.generate_guid());
 
-        let meta = TarMeta::default();
-        let mut tar_io = SliceRimIO::new(ALPINE_PAYLOAD);
-        let mut resolver = TarResolver::new(&mut tar_io, &meta);
+        let mut tar_vfs = TarVfs::new(SliceRimIO::new(ALPINE_PAYLOAD), TarMeta::default());
 
         // 3.1. ESP partition (FAT32, 64 MiB with systemd-boot, kernel, initramfs)
-        let esp_root = match resolver.resolve_tree("esp/*") {
+        let esp_root = match tar_vfs.resolve_tree("esp/*") {
             Ok(root) => root,
             Err(e) => {
                 println!("[!] Failed to parse ESP tree from payload TAR: {:?}", e);
@@ -158,7 +156,7 @@ fn main() -> Status {
         .with_root(esp_root);
 
         // 3.2. Rootfs partition (EXT4, 160 MiB with full Alpine userspace + rim)
-        let rootfs_root = match resolver.resolve_tree("rootfs/*") {
+        let rootfs_root = match tar_vfs.resolve_tree("rootfs/*") {
             Ok(root) => root,
             Err(e) => {
                 println!("[!] Failed to parse rootfs tree from payload TAR: {:?}", e);
@@ -254,9 +252,8 @@ fn main() -> Status {
         println!("[*] Seamless In-Firmware Chainloading starting in 2 seconds...");
         uefi::boot::stall(core::time::Duration::from_secs(2));
 
-        let mut tar_io = SliceRimIO::new(ALPINE_PAYLOAD);
-        let mut resolver = TarResolver::new(&mut tar_io, &meta);
-        if let Ok(boot_data) = resolver.read_file("esp/EFI/BOOT/BOOTX64.EFI") {
+        let mut tar_vfs = TarVfs::new(SliceRimIO::new(ALPINE_PAYLOAD), TarMeta::default());
+        if let Ok(boot_data) = tar_vfs.read_file("esp/EFI/BOOT/BOOTX64.EFI") {
             println!(
                 "[+] Chainloading BOOTX64.EFI ({} bytes)...",
                 boot_data.len()

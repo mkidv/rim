@@ -14,7 +14,7 @@ use crate::meta::ZipMeta;
 use crate::types::*;
 use crc32fast::Hasher;
 use rimfs_core::checker::{Finding, FsChecker, FsCheckerResult, VerifierOptionsLike, VerifyReport};
-use rimio::RimIO;
+use rimio::RimRead;
 
 /// Configuration options for ZIP archive verification.
 #[derive(Debug, Clone)]
@@ -32,13 +32,13 @@ impl Default for ZipCheckerOptions {
 }
 
 /// Validates ZIP archive headers, central directory records, and payload CRC32 checksums.
-pub struct ZipChecker<'a, IO: RimIO + ?Sized> {
+pub struct ZipChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     _meta: &'a ZipMeta,
     pub options: ZipCheckerOptions,
 }
 
-impl<'a, IO: RimIO + ?Sized> ZipChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ZipChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ZipMeta) -> Self {
         Self {
             io,
@@ -48,7 +48,7 @@ impl<'a, IO: RimIO + ?Sized> ZipChecker<'a, IO> {
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for ZipChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for ZipChecker<'a, IO> {
     type Options = ZipCheckerOptions;
 
     fn check_root(&mut self, _opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {
@@ -103,7 +103,7 @@ struct ZipEntryCheck {
     data_offset: u64,
 }
 
-fn read_entries<IO: RimIO + ?Sized>(
+fn read_entries<IO: RimRead + ?Sized>(
     io: &mut IO,
     rep: &mut VerifyReport,
 ) -> FsCheckerResult<Vec<ZipEntryCheck>> {
@@ -254,7 +254,7 @@ fn read_entries<IO: RimIO + ?Sized>(
     Ok(entries)
 }
 
-fn find_eocd<IO: RimIO + ?Sized>(io: &mut IO, total_len: u64) -> FsCheckerResult<Option<u64>> {
+fn find_eocd<IO: RimRead + ?Sized>(io: &mut IO, total_len: u64) -> FsCheckerResult<Option<u64>> {
     let mut eocd_pos = None;
     let chunk_size = 262144usize;
     let mut scan_end = total_len;

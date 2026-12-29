@@ -33,6 +33,7 @@ pub struct ZipInjector<'a, IO: RimIO + ?Sized> {
     entries: Vec<ZipEntry>,
     path_stack: Vec<String>,
     cleaned_tail_start: Option<u64>,
+    archive_end: u64,
 }
 
 impl<'a, IO: RimIO + ?Sized> ZipInjector<'a, IO> {
@@ -44,7 +45,75 @@ impl<'a, IO: RimIO + ?Sized> ZipInjector<'a, IO> {
             entries: Vec::new(),
             path_stack: Vec::new(),
             cleaned_tail_start: None,
+            archive_end: 0,
         })
+    }
+
+    /// Returns the logical end offset (in bytes) of the archive after `flush()`.
+    #[inline]
+    pub(crate) fn archive_end(&self) -> u64 {
+        self.archive_end
+    }
+
+    /// Copies an existing ZIP entry into the destination archive without decompressing or recompressing
+    /// its payload, streaming raw compressed bytes directly via `rimio::copy_range`.
+    pub(crate) fn copy_raw_entry(
+        &mut self,
+        name: &str,
+        entry: &ZipEntry,
+        src: &mut dyn RimRead,
+        src_data_offset: u64,
+    ) -> FsInjectorResult {
+        let mut out_name = normalize_fs_path(name).to_string();
+        if entry.is_directory() && !out_name.ends_with('/') {
+            out_name.push('/');
+        }
+
+        let mut extra = Vec::new();
+        if let Some(dt) = entry.timestamp {
+            extra.extend_from_slice(&encode_extended_timestamp_extra(dt, true));
+        }
+        if let (Some(uid), Some(gid)) = (entry.uid, entry.gid) {
+            extra.extend_from_slice(&encode_unix_uid_gid_extra(uid, gid));
+        }
+
+        let lfh_offset = self.write_local_header(
+            &out_name,
+            entry.compression_method,
+            entry.mtime_dos,
+            entry.mdate_dos,
+            entry.crc32,
+            entry.compressed_size,
+            entry.uncompressed_size,
+            &extra,
+        )?;
+
+        if entry.compressed_size > 0 {
+            let chunk_len =
+                (64 * 1024usize).min(usize::try_from(entry.compressed_size).unwrap_or(64 * 1024));
+            let mut scratch = alloc::vec![0u8; chunk_len];
+            let mut remaining = entry.compressed_size;
+            let mut src_off = src_data_offset;
+            while remaining > 0 {
+                let to_copy = remaining.min(scratch.len() as u64) as usize;
+                src.read_at(src_off, &mut scratch[..to_copy])?;
+                self.io.write_at(self.current_offset, &scratch[..to_copy])?;
+                self.current_offset = self
+                    .current_offset
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                src_off = src_off
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                remaining -= to_copy as u64;
+            }
+        }
+
+        let mut cloned = entry.clone();
+        cloned.name = out_name;
+        cloned.local_header_offset = lfh_offset;
+        self.entries.push(cloned);
+        Ok(())
     }
 
     fn entry_path(&self, name: &str) -> String {
@@ -655,6 +724,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
         let archive_end = eocd_offset
             .checked_add(END_OF_CENTRAL_DIR_FIXED_SIZE as u64)
             .ok_or(rimio::RimIOError::OutOfBounds)?;
+        self.archive_end = archive_end;
         let storage_end = self.io.total_size()?;
         let clean_start = archive_end;
         let clean_end = self
@@ -675,7 +745,8 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
 #[cfg(test)]
 mod regression_tests {
     use super::*;
-    use crate::core::traits::FsTreeResolver;
+    use crate::core::vfs::FsVfs;
+    use crate::vfs::ZipVfs;
     use alloc::vec;
     use rimio::RimWrite;
     #[test]
@@ -689,8 +760,8 @@ mod regression_tests {
             .write_file("probe", &mut source, 7, &FileAttributes::new_file())
             .unwrap();
         injector.flush().unwrap();
-        let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
-        assert_eq!(resolver.read_file("probe").unwrap(), b"content");
+        let mut vfs = ZipVfs::new(&mut io, meta);
+        assert_eq!(vfs.read_file("probe").unwrap(), b"content");
     }
     #[test]
     fn stored_payload_checks_crc_including_zero_and_size() {
@@ -714,12 +785,12 @@ mod regression_tests {
             let mut storage = good.clone();
             let mut damaged = rimio::MemRimIO::new(&mut storage);
             damaged.write_at(offset, &value.to_le_bytes()).unwrap();
-            let mut resolver = crate::ZipResolver::try_new(&mut damaged, &meta).unwrap();
-            assert!(resolver.read_file("probe").is_err());
+            let mut vfs = ZipVfs::new(&mut damaged, meta.clone());
+            assert!(vfs.read_file("probe").is_err());
         }
         let mut damaged = rimio::MemRimIO::new(&mut good);
         damaged.write_at(central, &[0; 4]).unwrap();
-        assert!(crate::ZipResolver::try_new(&mut damaged, &meta).is_err());
+        assert!(ZipVfs::open(&mut damaged).is_err());
     }
     #[cfg(feature = "deflate")]
     #[test]
@@ -742,16 +813,16 @@ mod regression_tests {
         let central = injector.current_offset;
         injector.flush().unwrap();
         {
-            let mut resolver = crate::ZipResolver::with_payload_budget(&mut io, &meta, 1024);
-            assert!(resolver.open_file("probe").is_err());
+            let mut vfs = ZipVfs::new(&mut io, meta.clone()).with_payload_budget(1024);
+            assert!(vfs.open_file("probe").is_err());
         }
         {
-            let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
-            assert_eq!(resolver.read_file("probe").unwrap(), [7; 4096]);
+            let mut vfs = ZipVfs::new(&mut io, meta.clone());
+            assert_eq!(vfs.read_file("probe").unwrap(), [7; 4096]);
         }
         io.write_at(central + 16, &0u32.to_le_bytes()).unwrap();
-        let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
-        assert!(resolver.open_file("probe").is_err());
+        let mut vfs = ZipVfs::new(&mut io, meta);
+        assert!(vfs.read_file("probe").is_err());
     }
     #[cfg(feature = "deflate")]
     #[test]
@@ -785,8 +856,8 @@ mod regression_tests {
             .unwrap();
         injector.flush().unwrap();
 
-        let mut resolver = crate::ZipResolver::try_new(&mut io, &meta).unwrap();
-        assert_eq!(resolver.read_file("big.bin").unwrap(), payload);
+        let mut vfs = ZipVfs::new(&mut io, meta);
+        assert_eq!(vfs.read_file("big.bin").unwrap(), payload);
     }
     #[test]
     fn stored_open_file_reads_payload_in_single_pass() {
@@ -828,9 +899,10 @@ mod regression_tests {
             inner: rimio::SliceRimIO::new(&disk),
             bytes_read: &bytes_read,
         };
-        let mut resolver = crate::ZipResolver::try_new(&mut counting, &meta).unwrap();
+        let mut vfs = ZipVfs::new(&mut counting, meta);
+        let _ = vfs.stat("stored.bin").unwrap();
         let after_index = bytes_read.get();
-        let data = resolver.read_file("stored.bin").unwrap();
+        let data = vfs.read_file("stored.bin").unwrap();
         assert_eq!(data, payload);
         // Header (30 B) + single pass of payload (32 KiB); must be far below 2x payload.
         let payload_io = bytes_read.get() - after_index;

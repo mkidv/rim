@@ -3,28 +3,28 @@
 //! TAR archive format and block boundary checker.
 
 use crate::meta::TarMeta;
-use crate::resolver::TarResolver;
+use crate::vfs::read_ops;
 use rimfs_core::checker::{FsChecker, FsCheckerResult, VerifierOptionsLike, VerifyReport};
 use rimfs_core::errors::{FsCheckerError, FsResolverError};
-use rimio::RimIO;
+use rimio::RimRead;
 
 #[derive(Debug, Clone, Default)]
 pub struct TarCheckerOptions;
 impl VerifierOptionsLike for TarCheckerOptions {}
 
 /// Validates TAR archive consistency, checksums, and block alignments.
-pub struct TarChecker<'a, IO: RimIO + ?Sized> {
+pub struct TarChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     _meta: &'a TarMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> TarChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> TarChecker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a TarMeta) -> Self {
         Self { io, _meta: meta }
     }
 }
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for TarChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for TarChecker<'a, IO> {
     type Options = TarCheckerOptions;
 
     fn check_content(
@@ -32,7 +32,7 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for TarChecker<'a, IO> {
         _opt: &Self::Options,
         rep: &mut VerifyReport,
     ) -> FsCheckerResult<()> {
-        if let Err(error) = TarResolver::new(self.io, self._meta).scan_entries(|_, _| {}) {
+        if let Err(error) = read_ops::scan_entries(self.io, |_| {}) {
             if let FsResolverError::IO(error) = error {
                 return Err(FsCheckerError::IO(error));
             }

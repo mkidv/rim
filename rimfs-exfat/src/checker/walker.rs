@@ -15,13 +15,13 @@ pub use crate::core::checker::stats::WalkerStats;
 
 use super::{Finding, FsCheckerResult, VerifyReport};
 
-pub struct ExFatWalker<'a, IO: RimIO + ?Sized> {
+pub struct ExFatWalker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExFatMeta,
     pub reachable_bitmap: Vec<u8>,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExFatWalker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExFatWalker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExFatMeta) -> Self {
         let bit_size = meta.cluster_count.div_ceil(8) as usize;
         Self {
@@ -108,13 +108,13 @@ impl<'a, IO: RimIO + ?Sized> ExFatWalker<'a, IO> {
                     }
 
                     if child.size() > 0 {
-                        self.mark_reachable(child.first_cluster(), child.size() as u64)?;
+                        self.mark_reachable(child.first_cluster(), child.size())?;
                     }
                     stack.push((first, depth + 1));
                 } else {
                     // File
                     if child.size() > 0 {
-                        self.mark_reachable(child.first_cluster(), child.size() as u64)?;
+                        self.mark_reachable(child.first_cluster(), child.size())?;
                     }
                     stats.files_found += 1;
                 }
@@ -190,12 +190,12 @@ impl<'a, IO: RimIO + ?Sized> ExFatWalker<'a, IO> {
                         return Ok(());
                     }
                     _ => {
-                        if type_byte & 0x80 == 0 {
-                            // deleted
-                            lfn_stack.clear();
-                            raw_primary = None;
-                            raw_stream = None;
+                        if let (Some(p), Some(s)) = (raw_primary.take(), raw_stream.take())
+                            && let Ok(e) = ExFatEntries::from_raw(&lfn_stack, &p, &s)
+                        {
+                            entries.push(e);
                         }
+                        lfn_stack.clear();
                     }
                 }
             }

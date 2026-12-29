@@ -61,14 +61,15 @@ impl UpcaseHandle {
         // Upcase table is always contiguous
         io.read_block_best_effort(offset, &mut blob, meta.unit_size() as usize)?;
 
-        // Use core constructor
-        let handle = CoreUpcase::from_bytes(&blob).map_err(|_| "upcase_parse_error")?;
+        // Use core constructor without extra copy
+        let handle = CoreUpcase::from_owned_bytes(blob.into_boxed_slice())
+            .map_err(|_| "upcase_parse_error")?;
 
         Ok(Self(handle))
     }
 
     pub fn from_flavor(flavor: &UpcaseFlavor) -> Self {
-        let (compressed, _checksum, _len): (&[u8], u32, usize) = match flavor {
+        let (bytes, checksum, _len): (&'static [u8], u32, usize) = match flavor {
             UpcaseFlavor::Minimal => (
                 &EXFAT_UPCASE_MINIMAL,
                 EXFAT_UPCASE_MINIMAL_CHECKSUM,
@@ -80,10 +81,9 @@ impl UpcaseHandle {
                 EXFAT_UPCASE_FULL_LENGTH,
             ),
         };
-        // Wait, original code did:
-        // This implies the constants are NOT compressed, just bytes.
 
-        let handle = CoreUpcase::from_bytes(compressed).expect("Invalid static upcase table");
+        let handle = CoreUpcase::from_static_bytes(bytes, Some(checksum))
+            .expect("Invalid static upcase table");
         Self(handle)
     }
 }

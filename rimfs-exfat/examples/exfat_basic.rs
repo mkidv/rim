@@ -36,8 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut resolve_io = IOCounter::with_align(check_io.into_inner(), align);
     let t = Instant::now();
-    let mut resolver = ExFatResolver::new(&mut resolve_io, &meta);
-    assert_eq!(resolver.read_file("hello.txt")?, b"hello from exFAT\n");
+    let mut vfs = ExFatVfs::new(&mut resolve_io, meta.clone());
+    assert_eq!(vfs.read_file("hello.txt")?, b"hello from exFAT\n");
     let resolve = (t.elapsed(), resolve_io.snapshot());
 
     println!("exFAT example completed in {:?}", total.elapsed());

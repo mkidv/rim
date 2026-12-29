@@ -270,6 +270,24 @@ impl<'a> MftAllocator<'a> {
         })
     }
 
+    /// Free a previously allocated MFT record bit in `$MFT::$BITMAP`.
+    pub fn free_record<IO: RimIO + ?Sized>(
+        &mut self,
+        io: &mut IO,
+        record_num: u64,
+    ) -> FsAllocatorResult<()> {
+        if self.driver.meta.size == 0 || record_num <= MFT_RECORD_USNJRNL {
+            return Ok(());
+        }
+        self.driver
+            .set_bit(io, record_num, false)
+            .map_err(FsAllocatorError::IO)?;
+        if record_num < self.next_mft_record {
+            self.next_mft_record = record_num;
+        }
+        Ok(())
+    }
+
     /// Flush the modified bitmap back to disk.
     pub fn flush<IO: RimIO + ?Sized>(&mut self, io: &mut IO) -> FsAllocatorResult<()> {
         if self.driver.meta.size > 0 {
@@ -299,11 +317,19 @@ impl<'a> FsAllocator<MftHandle> for MftAllocator<'a> {
             return Ok(MftHandle(start));
         }
 
-        let start = self
+        let start = match self
             .driver
             .find_next_free(io, self.next_mft_record, count)
             .map_err(FsAllocatorError::IO)?
-            .ok_or(FsAllocatorError::OutOfBlocks)?;
+        {
+            Some(s) => s,
+            None if self.next_mft_record > MFT_RECORD_USNJRNL + 1 => self
+                .driver
+                .find_next_free(io, MFT_RECORD_USNJRNL + 1, count)
+                .map_err(FsAllocatorError::IO)?
+                .ok_or(FsAllocatorError::OutOfBlocks)?,
+            None => return Err(FsAllocatorError::OutOfBlocks),
+        };
 
         if start + count > self.meta.reserved_mft_records {
             return Err(FsAllocatorError::OutOfBlocks);

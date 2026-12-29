@@ -8,7 +8,7 @@ use crate::{FsMeta, Validate};
 use crate::{constant::*, meta::FatMeta, types::FatVbr};
 use rimio::prelude::*;
 
-pub fn check_boot<IO: RimIO + ?Sized>(
+pub fn check_boot<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     rep: &mut VerifyReport,
@@ -26,7 +26,7 @@ pub fn check_boot<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-pub fn boot_compare_main_backup<IO: RimIO + ?Sized>(
+pub fn boot_compare_main_backup<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     rep: &mut VerifyReport,
@@ -46,7 +46,7 @@ pub fn boot_compare_main_backup<IO: RimIO + ?Sized>(
     Ok(())
 }
 
-pub fn boot_compare_sector2_backup<IO: RimIO + ?Sized>(
+pub fn boot_compare_sector2_backup<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     rep: &mut VerifyReport,
@@ -99,7 +99,7 @@ pub fn boot_geometry_sanity(meta: &FatMeta, rep: &mut VerifyReport) {
     ));
 }
 
-pub fn check_fsinfo_consistency<IO: RimIO + ?Sized>(
+pub fn check_fsinfo_consistency<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &FatMeta,
     tol_percent: u8,

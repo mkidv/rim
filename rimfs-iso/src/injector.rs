@@ -18,7 +18,8 @@ use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsInjectorError, FsInjectorResult};
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::{FsNodeCounts, FsTreeResolver, attr::FileAttributes, node::FsNode};
+use rimfs_core::resolver::{FsNodeCounts, attr::FileAttributes, node::FsNode};
+use rimfs_core::vfs::FsVfs;
 use rimio::{RimIO, RimRead};
 
 /// Serializes and writes `FsNode` trees into a complete ISO 9660 / Joliet / Rock Ridge / El Torito image.
@@ -721,9 +722,9 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
         Ok(())
     }
 
-    fn stream_resolver_file_payloads(
+    fn stream_vfs_file_payloads(
         &mut self,
-        resolver: &mut dyn FsTreeResolver,
+        src: &mut dyn FsVfs,
         plan: &IsoLayoutPlan,
     ) -> FsInjectorResult<()> {
         let max_size = plan
@@ -746,9 +747,9 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
                     .source_path
                     .as_deref()
                     .ok_or(FsInjectorError::Invalid(
-                        "Missing resolver source path for planned ISO file",
+                        "Missing VFS source path for planned ISO file",
                     ))?;
-            let mut source = resolver.open_file(source_path)?;
+            let mut source = src.open_file(source_path)?;
             let mut remaining = planned_file.size;
             let mut src_off = 0;
             let mut dst_off = planned_file.lba as u64 * ISO_SECTOR_SIZE as u64;
@@ -769,7 +770,7 @@ impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
 impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
     fn write_dir(&mut self, _name: &str, _attr: &FileAttributes) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental directory mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental directory mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
@@ -781,13 +782,13 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         _attr: &FileAttributes,
     ) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental file mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental file mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
     fn set_root_context(&mut self, _attr: &FileAttributes) -> FsInjectorResult {
         Err(FsInjectorError::Unsupported(
-            "ISO 9660 does not support individual incremental root mutations; use inject_tree or inject_tree_from_resolver",
+            "ISO 9660 does not support individual incremental root mutations; use inject_tree or inject_tree_from_vfs",
         ))
     }
 
@@ -799,28 +800,36 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         Ok(())
     }
 
-    fn inject_tree_from_resolver(
+    fn inject_tree_from_vfs(
         &mut self,
-        resolver: &mut dyn FsTreeResolver,
+        src: &mut dyn FsVfs,
         path: &str,
     ) -> FsInjectorResult<FsNodeCounts> {
-        let (plan, counts) = IsoLayoutPlan::build_from_resolver(resolver, path, self.meta)?;
+        let (plan, counts) = IsoLayoutPlan::build_from_vfs(src, path, self.meta)?;
         self.write_plan(&plan)?;
-        self.stream_resolver_file_payloads(resolver, &plan)?;
+        self.stream_vfs_file_payloads(src, &plan)?;
         self.io.flush()?;
         Ok(counts)
-    }
-
-    fn inject_entry_from_resolver(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.inject_tree_from_resolver(resolver, path)
     }
 
     fn flush(&mut self) -> FsInjectorResult {
         self.io.flush()?;
         Ok(())
+    }
+}
+
+impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
+    /// Streams a full ISO 9660 / Joliet / Rock Ridge / El Torito image from `src` and returns
+    /// the exact logical image size in bytes (`plan.total_sectors * 2048`).
+    pub(crate) fn inject_tree_from_vfs_with_size(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+    ) -> FsInjectorResult<u64> {
+        let (plan, _) = IsoLayoutPlan::build_from_vfs(src, path, self.meta)?;
+        self.write_plan(&plan)?;
+        self.stream_vfs_file_payloads(src, &plan)?;
+        self.io.flush()?;
+        Ok(plan.total_sectors as u64 * ISO_SECTOR_SIZE as u64)
     }
 }

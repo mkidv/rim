@@ -4,7 +4,7 @@
 
 use memchr::memmem;
 use rimfs::core::checker::{FsChecker, Severity, VerifyReport};
-use rimfs::core::resolver::FsTreeResolver;
+use rimfs::core::vfs::FsVfs;
 use rimio::prelude::*;
 use rimio::utils::{DiffPrettyOptions, DiffRange, diff_streamed_bytes_pretty};
 use rimpart::DEFAULT_SECTOR_SIZE;
@@ -412,28 +412,27 @@ fn run_ls(path: &str, part_idx: usize, dir_path: &str) {
     let entries = match part.fs {
         FsKind::Ntfs => {
             let meta = rimfs::ntfs::NtfsMeta::from_io(&mut io).expect("NtfsMeta failed");
-            let mut res = rimfs::ntfs::traits::NtfsResolver::new(&mut io, &meta);
-            res.read_dir(dir_path)
+            let mut vfs = rimfs::ntfs::NtfsVfs::new(&mut io, meta);
+            vfs.read_dir(dir_path)
         }
         FsKind::Fat => {
             let meta = rimfs::fat::FatMeta::from_io(&mut io).expect("FatMeta failed");
-            let mut res = rimfs::fat::traits::FatResolver::new(&mut io, &meta);
-            res.read_dir(dir_path)
+            let mut vfs = rimfs::fat::FatVfs::new(&mut io, meta);
+            vfs.read_dir(dir_path)
         }
         FsKind::ExFat => {
             let meta = rimfs::exfat::ExFatMeta::from_io(&mut io).expect("ExFatMeta failed");
-            let mut res = rimfs::exfat::traits::ExFatResolver::new(&mut io, &meta);
-            res.read_dir(dir_path)
+            let mut vfs = rimfs::exfat::ExFatVfs::new(&mut io, meta);
+            vfs.read_dir(dir_path)
         }
         FsKind::Ext => {
             let meta = rimfs::ext::ExtMeta::from_io(&mut io).expect("ExtMeta failed");
-            let mut res = rimfs::ext::traits::ExtResolver::new(&mut io, &meta);
-            res.read_dir(dir_path)
+            let mut vfs = rimfs::ext::ExtVfs::new(&mut io, meta);
+            vfs.read_dir(dir_path)
         }
         FsKind::Iso => {
-            let meta = rimfs::iso::IsoMeta::default();
-            let mut res = rimfs::iso::IsoResolver::new(&mut io, &meta);
-            res.read_dir(dir_path)
+            let mut vfs = rimfs::iso::IsoVfs::new(&mut io, rimfs::iso::IsoMeta::default());
+            vfs.read_dir(dir_path)
         }
         FsKind::Unknown => {
             println!("[-] Unknown filesystem");
@@ -469,28 +468,27 @@ fn run_cat(path: &str, part_idx: usize, file_path: &str) {
     let bytes = match part.fs {
         FsKind::Ntfs => {
             let meta = rimfs::ntfs::NtfsMeta::from_io(&mut io).expect("NtfsMeta failed");
-            let mut res = rimfs::ntfs::traits::NtfsResolver::new(&mut io, &meta);
-            res.read_file(file_path)
+            let mut vfs = rimfs::ntfs::NtfsVfs::new(&mut io, meta);
+            vfs.read_file(file_path)
         }
         FsKind::Fat => {
             let meta = rimfs::fat::FatMeta::from_io(&mut io).expect("FatMeta failed");
-            let mut res = rimfs::fat::traits::FatResolver::new(&mut io, &meta);
-            res.read_file(file_path)
+            let mut vfs = rimfs::fat::FatVfs::new(&mut io, meta);
+            vfs.read_file(file_path)
         }
         FsKind::ExFat => {
             let meta = rimfs::exfat::ExFatMeta::from_io(&mut io).expect("ExFatMeta failed");
-            let mut res = rimfs::exfat::traits::ExFatResolver::new(&mut io, &meta);
-            res.read_file(file_path)
+            let mut vfs = rimfs::exfat::ExFatVfs::new(&mut io, meta);
+            vfs.read_file(file_path)
         }
         FsKind::Ext => {
             let meta = rimfs::ext::ExtMeta::from_io(&mut io).expect("ExtMeta failed");
-            let mut res = rimfs::ext::traits::ExtResolver::new(&mut io, &meta);
-            res.read_file(file_path)
+            let mut vfs = rimfs::ext::ExtVfs::new(&mut io, meta);
+            vfs.read_file(file_path)
         }
         FsKind::Iso => {
-            let meta = rimfs::iso::IsoMeta::default();
-            let mut res = rimfs::iso::IsoResolver::new(&mut io, &meta);
-            res.read_file(file_path)
+            let mut vfs = rimfs::iso::IsoVfs::new(&mut io, rimfs::iso::IsoMeta::default());
+            vfs.read_file(file_path)
         }
         FsKind::Unknown => {
             println!("[-] Unknown filesystem");

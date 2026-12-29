@@ -3,8 +3,12 @@
 //! Generic FsFilesystem contract conformance suite for NTFS.
 
 use crate::filesystem::Ntfs;
+use crate::formatter::NtfsFormatter;
 use crate::meta::NtfsMeta;
-use rimfs_core::testing::{FsCapabilities, test_fs_contract_compliance};
+use crate::vfs::NtfsFsDriver;
+use rimfs_core::testing::{
+    FsCapabilities, test_fs_contract_compliance, test_vfs_mut_contract_compliance,
+};
 use rimio::MemRimIO;
 
 #[test]
@@ -23,4 +27,15 @@ fn test_ntfs_core_conformance() {
     };
 
     test_fs_contract_compliance::<Ntfs, _, _>(&mut io, &meta, caps);
+}
+
+#[test]
+fn test_ntfs_vfs_mut_conformance() {
+    let meta = NtfsMeta::new(16 * 1024 * 1024, Some("NTFS_RW")).unwrap();
+    let mut disk = vec![0u8; meta.volume_size_bytes as usize];
+    {
+        let mut io = MemRimIO::new(&mut disk);
+        NtfsFormatter::new(&mut io, &meta).format(false).unwrap();
+    }
+    test_vfs_mut_contract_compliance(&NtfsFsDriver::new(), &disk);
 }

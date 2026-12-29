@@ -100,9 +100,8 @@ fn bench_ntfs_large_read(c: &mut Criterion) {
         b.iter_with_setup(
             || disk_buf.clone(),
             |mut local_buf| {
-                let mut io = MemRimIO::new(&mut local_buf);
-                let mut resolver = NtfsResolver::new(&mut io, &meta);
-                let data = resolver.read_file("/large.bin").unwrap();
+                let mut vfs = NtfsVfs::new(MemRimIO::new(&mut local_buf), meta.clone());
+                let data = vfs.read_file("/large.bin").unwrap();
                 assert_eq!(data.len(), WRITE_SIZE);
             },
         );

@@ -2,9 +2,9 @@
 //! Native automated tests for the WASM demo layout and synthesizer.
 
 use super::*;
-use rimfs::core::resolver::FsTreeResolver;
-use rimfs_ext::{ExtMeta, ExtResolver};
-use rimfs_fat::{FatMeta, FatResolver};
+use rimfs::core::vfs::FsVfs;
+use rimfs_ext::{ExtMeta, ExtVfs};
+use rimfs_fat::{FatMeta, FatVfs};
 use rimio::RimIO;
 use rimpart::gpt::decode_gpt_name;
 
@@ -29,8 +29,8 @@ fn test_wasm_demo_layout_synthesis_and_validation() {
     io.set_offset(p1_offset);
 
     let fat_meta = FatMeta::new_fat32(p1_len, Some("BOOT")).expect("FAT32 meta failed");
-    let mut fat_resolver = FatResolver::new(&mut io, &fat_meta);
-    let fat_tree = fat_resolver
+    let mut fat_vfs = FatVfs::new(&mut io, fat_meta);
+    let fat_tree = fat_vfs
         .resolve_tree("/*")
         .expect("FAT32 resolve_tree failed");
     assert!(
@@ -45,8 +45,8 @@ fn test_wasm_demo_layout_synthesis_and_validation() {
     io.set_offset(p2_offset);
 
     let ext_meta = ExtMeta::new(p2_len, Some("ROOTFS")).unwrap();
-    let mut ext_resolver = ExtResolver::new(&mut io, &ext_meta);
-    let ext_tree = ext_resolver
+    let mut ext_vfs = ExtVfs::new(&mut io, ext_meta);
+    let ext_tree = ext_vfs
         .resolve_tree("/*")
         .expect("EXT4 resolve_tree failed");
     let ext_tree_str = format!("{ext_tree}");

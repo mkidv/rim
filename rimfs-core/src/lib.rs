@@ -31,6 +31,8 @@ pub mod resolver;
 pub mod testing;
 pub mod utils;
 pub mod validate;
+#[cfg(feature = "alloc")]
+pub mod vfs;
 
 pub mod traits {
     pub use super::allocator::{FsAllocator, FsHandle};
@@ -42,10 +44,13 @@ pub mod traits {
     pub use super::injector::{FsContext, FsInjector, FsTreeInjector};
     pub use super::meta::FsMeta;
     #[cfg(feature = "alloc")]
-    pub use super::resolver::{
-        FsNode, FsResolver, FsTreeResolver, attr::FileAttributes, attr::NodeKind,
-    };
+    pub use super::resolver::{FsNode, attr::FileAttributes, attr::NodeKind};
     pub use super::validate::Validate;
+    #[cfg(feature = "alloc")]
+    pub use super::vfs::{
+        AbortOutcome, FsDriver, FsRegistry, FsVfs, FsVfsError, FsVfsMut, FsVfsResult,
+        MutationState, ProbeMatch, VfsCapabilities, VfsDirEntry, VfsMutationGuard, VfsStat,
+    };
 }
 
 pub use errors::*;
@@ -57,6 +62,4 @@ pub use utils::path_utils::*;
 pub use utils::{time_utils::*, volume::*};
 
 #[cfg(feature = "std")]
-pub use injector::std_injector::{StdInjector, StdOverwritePolicy};
-#[cfg(feature = "std")]
-pub use resolver::std_resolver::StdResolver;
+pub use vfs::std_vfs::StdVfs;

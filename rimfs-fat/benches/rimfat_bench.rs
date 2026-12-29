@@ -113,9 +113,8 @@ fn bench_rimfat_large_read(c: &mut Criterion) {
         b.iter_with_setup(
             || disk_buf.clone(),
             |mut local_buf| {
-                let mut io = MemRimIO::new(&mut local_buf);
-                let mut resolver = FatResolver::new(&mut io, &meta);
-                let data = resolver.read_file("/large.bin").unwrap();
+                let mut vfs = FatVfs::new(MemRimIO::new(&mut local_buf), meta.clone());
+                let data = vfs.read_file("/large.bin").unwrap();
                 assert_eq!(data.len(), WRITE_SIZE);
             },
         );
@@ -220,9 +219,8 @@ fn bench_rimfat_resolve_tree(c: &mut Criterion) {
         b.iter_with_setup(
             || disk_buf.clone(),
             |mut local_buf| {
-                let mut io = MemRimIO::new(&mut local_buf);
-                let mut resolver = FatResolver::new(&mut io, &meta);
-                let node = resolver.resolve_tree("/*").unwrap();
+                let mut vfs = FatVfs::new(MemRimIO::new(&mut local_buf), meta.clone());
+                let node = vfs.resolve_tree("/*").unwrap();
                 assert_eq!(node.counts().files, NUM_FILES);
             },
         );

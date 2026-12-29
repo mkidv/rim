@@ -120,7 +120,7 @@ impl ZipMeta {
     pub fn from_io<IO: rimio::RimRead + ?Sized>(io: &mut IO) -> rimfs_core::FsResult<Self> {
         let total_size = io.total_size()?;
         let meta = Self::new(total_size, None)?;
-        crate::resolver::ZipResolver::try_new(io, &meta)?;
+        crate::vfs::read_ops::load_index(io)?;
         Ok(meta)
     }
 

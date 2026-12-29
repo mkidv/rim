@@ -6,8 +6,8 @@ use super::*;
 use alloc::format;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::FsTreeResolver;
 use rimfs_core::testing::{assert_has_error, assert_no_findings, basic_tree};
+use rimfs_core::vfs::FsVfs;
 use rimio::SliceRimIO;
 use rimio::{MemRimIO, RimRead, RimWrite};
 
@@ -25,7 +25,7 @@ fn archive_header(kind: u8, size: u64) -> [u8; 512] {
 }
 
 #[test]
-fn checker_and_resolver_reject_incomplete_archives() {
+fn checker_and_vfs_reject_incomplete_archives() {
     let meta = TarMeta::default();
     let mut bad_trailer = alloc::vec![0u8; 1024];
     bad_trailer[512] = 1;
@@ -44,12 +44,12 @@ fn checker_and_resolver_reject_incomplete_archives() {
         let mut report = VerifyReport::default();
         let result = TarChecker::new(&mut io, &meta).check_content(&TarCheckerOptions, &mut report);
         assert!(result.is_err() || report.has_error());
-        assert!(TarResolver::new(&mut io, &meta).resolve_entry("x").is_err());
+        assert!(TarVfs::new(&mut io, meta.clone()).stat("x").is_err());
     }
 }
 
 #[test]
-fn checker_and_resolver_share_gnu_long_link_handling() {
+fn checker_and_vfs_share_gnu_long_link_handling() {
     let meta = TarMeta::default();
     let mut bytes = [0; 4096];
     let mut io = MemRimIO::new(&mut bytes);
@@ -68,15 +68,13 @@ fn checker_and_resolver_share_gnu_long_link_handling() {
         .check_content(&TarCheckerOptions, &mut report)
         .unwrap();
     assert_no_findings(&report);
-    let (entry, _) = TarResolver::new(&mut io, &meta)
-        .resolve_entry("link")
-        .unwrap();
-    assert_eq!(entry.link_name, target);
+    let target_read = TarVfs::new(&mut io, meta).read_link("link").unwrap();
+    assert_eq!(target_read, target);
 }
 
 // Direct creation on zeroed storage and read-only I/O are distinct from conformance.
 #[test]
-fn test_tar_create_without_formatter_and_read_only_resolver() {
+fn test_tar_create_without_formatter_and_read_only_vfs() {
     let meta = TarMeta::default();
     let mut disk_buf = [0u8; 10240];
     let mut io = MemRimIO::new(&mut disk_buf);
@@ -84,10 +82,10 @@ fn test_tar_create_without_formatter_and_read_only_resolver() {
         .unwrap()
         .inject_tree(&mut basic_tree())
         .unwrap();
-    let mut slice_io = SliceRimIO::new(&disk_buf);
-    let mut resolver = TarResolver::new(&mut slice_io, &meta);
+    let slice_io = SliceRimIO::new(&disk_buf);
+    let mut vfs = TarVfs::new(slice_io, meta);
     assert_eq!(
-        resolver.read_file("subdir/nested.txt").unwrap(),
+        vfs.read_file("subdir/nested.txt").unwrap(),
         b"Nested file content"
     );
 }
@@ -141,18 +139,7 @@ fn test_tar_long_path_ustar_and_gnu() {
         .unwrap();
     injector.flush().unwrap();
 
-    let mut slice_io = SliceRimIO::new(&disk_buf);
-    let mut resolver = TarResolver::new(&mut slice_io, &meta);
-
-    let (entry1, _) = resolver.resolve_entry(&ustar_path).unwrap();
-    assert_eq!(entry1.name, ustar_path);
-    let start1 = entry1.data_offset as usize;
-    let end1 = start1 + entry1.size as usize;
-    assert_eq!(&disk_buf[start1..end1], b"ustar_content");
-
-    let (entry2, _) = resolver.resolve_entry(&gnu_path).unwrap();
-    assert_eq!(entry2.name, gnu_path);
-    let start2 = entry2.data_offset as usize;
-    let end2 = start2 + entry2.size as usize;
-    assert_eq!(&disk_buf[start2..end2], b"gnu_content");
+    let mut vfs = TarVfs::new(SliceRimIO::new(&disk_buf), meta);
+    assert_eq!(vfs.read_file(&ustar_path).unwrap(), b"ustar_content");
+    assert_eq!(vfs.read_file(&gnu_path).unwrap(), b"gnu_content");
 }

@@ -23,11 +23,14 @@ pub fn checksum_table_bytes(bytes: &[u8]) -> u32 {
     checksum
 }
 
+enum UpcaseBytes {
+    Static(&'static [u8]),
+    Owned(Box<[u8]>),
+}
+
 pub struct UpcaseHandle {
-    table: Box<[u16]>,
-    bytes: Box<[u8]>,
-    len: usize,
-    checksum: u32,
+    bytes: UpcaseBytes,
+    checksum: Option<u32>,
 }
 
 impl UpcaseHandle {
@@ -36,9 +39,10 @@ impl UpcaseHandle {
 
     #[inline]
     pub fn upper(&self, cu: u16) -> u16 {
-        let idx = cu as usize;
-        if idx < self.table.len() {
-            self.table[idx]
+        let bytes = self.as_bytes();
+        let idx = (cu as usize) * 2;
+        if idx + 1 < bytes.len() {
+            u16::from_le_bytes([bytes[idx], bytes[idx + 1]])
         } else {
             cu
         }
@@ -47,26 +51,50 @@ impl UpcaseHandle {
     #[inline]
     pub fn checksum(&self) -> u32 {
         self.checksum
+            .unwrap_or_else(|| checksum_table_bytes(self.as_bytes()))
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.as_bytes().len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.as_bytes().is_empty()
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        match &self.bytes {
+            UpcaseBytes::Static(b) => b,
+            UpcaseBytes::Owned(b) => b,
+        }
     }
 
-    #[inline]
-    pub fn as_u16(&self) -> &[u16] {
-        &self.table
+    /// Borrow a static little-endian UTF-16 upcase table with zero heap allocation.
+    pub fn from_static_bytes(
+        bytes: &'static [u8],
+        checksum: Option<u32>,
+    ) -> Result<Self, &'static str> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("upcase_size_not_even");
+        }
+        Ok(Self {
+            bytes: UpcaseBytes::Static(bytes),
+            checksum,
+        })
+    }
+
+    /// Take ownership of a little-endian UTF-16 upcase table buffer without extra copies.
+    pub fn from_owned_bytes(bytes: Box<[u8]>) -> Result<Self, &'static str> {
+        if !bytes.len().is_multiple_of(2) {
+            return Err("upcase_size_not_even");
+        }
+        Ok(Self {
+            bytes: UpcaseBytes::Owned(bytes),
+            checksum: None,
+        })
     }
 
     /// Read Upcase table from IO.
@@ -77,39 +105,21 @@ impl UpcaseHandle {
             return Err("upcase_size_not_even");
         }
 
-        let len = blob.len();
-        let checksum = checksum_table_bytes(blob);
-
-        let mut table = vec![0u16; len / 2].into_boxed_slice();
-        for (i, ch) in blob.chunks_exact(2).enumerate() {
-            table[i] = u16::from_le_bytes([ch[0], ch[1]]);
-        }
-
-        let mut bytes = vec![0u8; len].into_boxed_slice();
+        let mut bytes = vec![0u8; blob.len()].into_boxed_slice();
         bytes.copy_from_slice(blob);
 
         Ok(Self {
-            table,
-            bytes,
-            len,
-            checksum,
+            bytes: UpcaseBytes::Owned(bytes),
+            checksum: None,
         })
     }
 
     pub fn from_u16_slice(src_table: &[u16]) -> Self {
-        let len = src_table.len();
-        let mut table = vec![0u16; len].into_boxed_slice();
-        table.copy_from_slice(src_table);
-
-        let bytes = serialize_u16_to_le_bytes(&table);
-        let checksum = checksum_table_bytes(&bytes);
-        let len = bytes.len();
+        let bytes = serialize_u16_to_le_bytes(src_table);
 
         Self {
-            table,
-            bytes,
-            len,
-            checksum,
+            bytes: UpcaseBytes::Owned(bytes),
+            checksum: None,
         }
     }
 
@@ -262,15 +272,11 @@ impl UpcaseHandle {
             table[off as usize] = val;
         }
 
-        let table = table.into_boxed_slice();
         let bytes = serialize_u16_to_le_bytes(&table);
-        let checksum = checksum_table_bytes(&bytes);
 
         Self {
-            table,
-            bytes,
-            len: Self::LEN_BYTES,
-            checksum,
+            bytes: UpcaseBytes::Owned(bytes),
+            checksum: None,
         }
     }
 }

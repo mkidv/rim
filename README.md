@@ -15,27 +15,28 @@ Designed from the ground up for high reliability, streaming I/O, rootless usersp
 
 ---
 
-## 📦 Modular Ecosystem (15 Workspace Crates + Forensic Analyzer)
+## 📦 Modular Ecosystem (16 Workspace Crates + Forensic Analyzer)
 
 The project is structured into modular, decoupled crates:
 
 | Crate | Role & Capabilities |
 |---|---|
-| **[`rimcli`](rimcli)** | Unified modern CLI producing the **`rim`** binary (`generate`, `convert`, `check`, `partition`, `inspect`, `copy`). |
+| **[`rimcli`](rimcli)** | Unified modern CLI producing the **`rim`** binary (`generate`, `convert`, `check`, `partition`, `inspect`, `ls`, `tree`, `cat`, `stat`, `shell`, `copy`). |
+| **[`rimdisk`](rimdisk)** | Portable `no_std + alloc` disk session (`DiskSession<'a>`), `SessionOptions`, bounded CoW sandbox overlay, non-destructive archive editing, and logical transfer engine. |
 | **[`rimgen`](rimgen)** | Pure library-first declarative storage synthesis engine (`Layout`, `LayoutConfig`, `build_on_io`). |
 | **[`rimimg`](rimimg)** | `no_std`-capable virtual machine disk containers (**RAW**, **VHD**, **VMDK**, **QCOW2**, **VDI**), detection, logical image I/O adapters, wrap/unwrap, and conversions. |
 | **[`rimhost`](rimhost)** | OS-native tooling integration (Windows PowerShell/Storage, Linux `losetup`/`mkfs`, macOS `diskutil`). |
-| **[`rimfs`](rimfs)** | Unified public facade crate for filesystems. |
-| **[`rimfs-core`](rimfs-core)** | Core traits (`FsFormatter`, `FsAllocator`, `FsInjector`, `FsResolver`, `FsChecker`), bitmaps, and resolvers. |
+| **[`rimfs`](rimfs)** | Unified public facade crate and modular `FsRegistry` (`default_registry()`) for all 7 filesystems. |
+| **[`rimfs-core`](rimfs-core)** | Core traits (`FsVfs`, `FsVfsMut`, `FsDriver`, `FsRegistry`, `FsFormatter`, `FsAllocator`, `FsTreeInjector`, `FsChecker`), `StdVfs`, `DryRunVfs`, `copy_vfs`, and shared archive mutation core. |
 | **[`rimfs-fat`](rimfs-fat)** | FAT12, FAT16, FAT32 implementation, plus the 64-bit optimized **RimFAT** integrity extension. |
 | **[`rimfs-exfat`](rimfs-exfat)** | ExFAT implementation with allocation bitmap tracking, upcase table compilation, and consistency checker. |
 | **[`rimfs-ext`](rimfs-ext)** | Ext2, Ext3, and Ext4 with 48-bit physical extent trees, indirect block maps, 32-bit UID/GID, and fast/slow symlinks. |
 | **[`rimfs-ntfs`](rimfs-ntfs)** | Pure-Rust NTFS 3.1 ($Boot, $MFT, non-resident $UpCase, $Secure, B-tree directory indexing, data runs). |
-| **[`rimfs-tar`](rimfs-tar)** | POSIX UStar archive filesystem driver (`no_std + alloc`) with full injector/resolver/checker support. |
-| **[`rimfs-zip`](rimfs-zip)** | ZIP archive filesystem driver (`no_std + alloc`) with Central Directory, ZIP64, and POSIX metadata. |
-| **[`rimfs-iso`](rimfs-iso)** | ISO 9660 optical and hybrid disk driver with Joliet (Unicode), Rock Ridge (POSIX), and El Torito (UEFI/BIOS). |
-| **[`rimpart`](rimpart)** | Partition table management for GPT, streaming GPT (`gpt_stream` on-the-fly CRC32), and MBR. |
-| **[`rimio`](rimio)** | Low-level I/O abstraction (`StdRimIO`, `FileRimIO` positioned I/O, `MemRimIO`, `MmapRimIO`, `UefiRimIO`). |
+| **[`rimfs-tar`](rimfs-tar)** | POSIX UStar / GNU `@LongLink` archive filesystem driver (`no_std + alloc`) with streaming `FsVfs` / `FsVfsMut` CRUD and checker support. |
+| **[`rimfs-zip`](rimfs-zip)** | ZIP archive filesystem driver (`no_std + alloc`) with Central Directory, ZIP64, zero-recompression `FsVfsMut` rebuild, and POSIX metadata. |
+| **[`rimfs-iso`](rimfs-iso)** | ISO 9660 optical disk driver with Joliet (Unicode), Rock Ridge (POSIX), El Torito (UEFI/BIOS), and streaming `FsVfsMut` remastering. |
+| **[`rimpart`](rimpart)** | Partition table management for GPT, streaming GPT (`gpt_stream` on-the-fly CRC32), and MBR (`512` B & `4096` B `4Kn` sectors). |
+| **[`rimio`](rimio)** | Low-level I/O abstraction (`RimRead`, `RimWrite`, `RimIO`, `BoundedRimRead`, `BoundedRimIO`, `BorrowedOverlayRimIO`, `FileRimIO`, `MemRimIO`, `MmapRimIO`, `UefiRimIO`). |
 | **[`sector-analyzer`](sector-analyzer)** | Forensic analysis tool (signatures, entropy, MFT/$Secure dumping, sector diffing). |
 
 ---
@@ -211,16 +212,16 @@ println!("Synthesized {} bytes in {:?}", report.total_bytes, report.total_durati
 
 ## Support Matrix
 
-| Format | Format | Inject | Resolve/read | Fast check | Deep check | `no_std + alloc` | Known limitations |
+| Format | Format | Inject | Streaming `FsVfs` | Interactive `FsVfsMut` | Fast / Deep check | `no_std + alloc` | Known limitations |
 |---|---:|---:|---:|---:|---:|---:|---|
-| FAT12/16/32 | Yes | Yes | Yes | Yes | Yes | Yes | FAT32 file sizes are bounded by the on-disk 32-bit file size field. |
-| RimFAT | Yes | Yes | Yes | Yes | Yes | Yes | RIM integrity extensions are RIM-specific and not a portable FAT extension. |
-| exFAT | Yes | Yes | Yes | Yes | Yes | Yes | Advanced vendor extensions are outside the current scope. |
-| EXT2/3/4 | Yes | Yes | Yes | Yes | Yes | Yes | Focuses on generated images, common extents/block maps, POSIX metadata and symlinks; not a complete kernel-grade EXT implementation. |
-| NTFS 3.1 | Yes | Yes | Yes | Yes | Yes | Yes | Supports generated NTFS images with resident/non-resident data, runlists, indexes and core system files; not every Windows NTFS feature is implemented. |
-| TAR UStar | Yes | Yes | Yes | Yes | Yes | Yes | POSIX UStar-oriented; non-UStar vendor extensions are limited. |
-| ZIP | Yes | Yes | Yes | Yes | Yes | Yes | Store/Deflate plumbing and ZIP64 structures are present; encrypted archives are not supported. |
-| ISO 9660 | Yes | Yes | Yes | Yes | Yes | Yes | Joliet/Rock Ridge/El Torito coverage targets generated images, not arbitrary mastering edge cases. |
+| FAT12/16/32 | Yes | Yes | Yes | Yes (in-place + batch) | Yes | Yes | FAT32 file sizes are bounded by the on-disk 32-bit file size field; batch mode disallows unsafe in-place replace. |
+| RimFAT | Yes | Yes | Yes | Yes (in-place + batch) | Yes | Yes | RIM integrity extensions are RIM-specific and not a portable FAT extension. |
+| exFAT | Yes | Yes | Yes | Yes (in-place + batch) | Yes | Yes | Full 64-bit file sizes (>4 GiB verified on 32-bit); advanced vendor extensions are outside scope. |
+| EXT2/3/4 | Yes | Yes | Yes | Yes (in-place + batch + symlinks) | Yes | Yes | Focuses on generated images, extents/block maps, sparse holes, POSIX metadata and symlinks; not a kernel-grade EXT driver. |
+| NTFS 3.1 | Yes | Yes | Yes | Yes (in-place + batch) | Yes | Yes | Supports resident/non-resident data, runlists, INDX B-trees, `$Secure`; not every Windows NTFS feature is implemented. |
+| TAR UStar | Yes | Yes | Yes | Yes (streaming `rebuild_to`) | Yes | Yes | USTAR & GNU `@LongLink`; PAX/sparse/hardlink entries are refused fail-closed on edit. |
+| ZIP | Yes | Yes | Yes | Yes (zero-recompress `rebuild_to`) | Yes | Yes | Store/Deflate streaming and ZIP64 supported; encrypted archives are not supported. |
+| ISO 9660 | Yes | Yes | Yes | Yes (streaming remaster `rebuild_to`) | Yes | Yes | Preserves Joliet, Rock Ridge, and standard El Torito boot images; hybrid MBR/GPT ISOs are refused fail-closed on edit. |
 
 ---
 
@@ -228,10 +229,11 @@ println!("Synthesized {} bytes in {:?}", report.total_bytes, report.total_durati
 
 For in-depth architectural specifications, design principles, and component deep dives, consult the dedicated technical guides in [`docs/`](docs/):
 
-- **[Architecture Overview (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)**: System design philosophy, 7-layer architecture diagram, runtime profiles (`no_std`, UEFI, WASM), and data flow pipelines.
-- **[Filesystem Engines & Contracts (`docs/FILESYSTEMS.md`)](docs/FILESYSTEMS.md)**: `rimfs-core` unified contracts (`FsFilesystem`, `FsFormatter`, `FsInjector`, `FsResolver`, `FsChecker`) and technical specifications for the 7 filesystem and archive drivers (FAT/RimFAT, ExFAT, EXT2/3/4, NTFS 3.1, ISO 9660, TAR, ZIP).
-- **[Containers, Partitions & Storage I/O (`docs/CONTAINERS.md`)](docs/CONTAINERS.md)**: The `RimIO` positioned I/O layer, `OverlayRimIO` copy-on-write engine, MBR/GPT and streaming partition tables (`rimpart`), and VM disk formats (`rimimg`: RAW, VHD, VMDK, VDI, QCOW2 dynamic sparse allocator).
-- **[Synthesis & Transfer Engine (`docs/SYNTHESIS_AND_TRANSFER.md`)](docs/SYNTHESIS_AND_TRANSFER.md)**: Declarative storage synthesis with `rimgen`, partition alignment and auto-sizing, universal rootless `rim copy` transfers, and `rimhost` OS integration.
+- **[Architecture Overview (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)**: System design philosophy, 7-layer architecture diagram (`rimdisk`, `FsVfs`/`FsVfsMut`), runtime profiles (`no_std`, UEFI, WASM), and data flow pipelines.
+- **[Filesystem Engines & Contracts (`docs/FILESYSTEMS.md`)](docs/FILESYSTEMS.md)**: `rimfs-core` unified contracts (`FsVfs`, `FsVfsMut`, `FsFilesystem`, `FsFormatter`, `FsTreeInjector`, `FsChecker`) and technical specifications for the 7 filesystem and archive drivers.
+- **[Containers, Partitions & Storage I/O (`docs/CONTAINERS.md`)](docs/CONTAINERS.md)**: The `RimRead`/`RimWrite`/`RimIO` positioned I/O layer, `BoundedRimRead`, `BorrowedOverlayRimIO` bounded sandbox engine, MBR/GPT (`512` B & `4Kn`) partition tables (`rimpart`), and VM disk formats (`rimimg`).
+- **[Synthesis, Session & Transfer Engine (`docs/SYNTHESIS_AND_TRANSFER.md`)](docs/SYNTHESIS_AND_TRANSFER.md)**: Declarative storage synthesis with `rimgen`, portable `rimdisk::DiskSession` & `SessionOptions`, universal rootless `rim copy` / `rim shell`, and `rimhost` OS integration.
+- **[Migration Guide 0.11.x → 0.12.0 (`docs/MIGRATION_0_12.md`)](docs/MIGRATION_0_12.md)**: Step-by-step migration from legacy `*Resolver` / `StdInjector` / `copy_tree` APIs to `FsVfs`, `FsVfsMut`, `copy_vfs`, and `DiskSession`.
 
 ---
 

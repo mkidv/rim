@@ -16,9 +16,10 @@ use alloc::{
 use crate::meta::IsoMeta;
 use crate::types::*;
 use rimfs_core::errors::{FsInjectorError, FsInjectorResult};
+use rimfs_core::resolver::FsNodeCounts;
 use rimfs_core::resolver::attr::{FileAttributes, NodeKind};
 use rimfs_core::resolver::node::FsNode;
-use rimfs_core::resolver::{FsNodeCounts, FsTreeResolver};
+use rimfs_core::vfs::{FsVfs, VfsStat};
 use rimfs_core::{extract_name_from_path, is_wildcard, join_paths, strip_wildcard};
 use time::OffsetDateTime;
 
@@ -93,24 +94,164 @@ impl IsoLayoutPlan {
         Ok(plan)
     }
 
-    pub(crate) fn build_from_resolver(
-        resolver: &mut dyn FsTreeResolver,
+    pub(crate) fn build_from_vfs(
+        src: &mut dyn FsVfs,
         path: &str,
         meta: &IsoMeta,
     ) -> FsInjectorResult<(Self, FsNodeCounts)> {
         let (mut plan, next_lba) = Self::new_with_boot_regions(meta)?;
         let counts = if is_wildcard(path) {
-            plan.collect_resolver_root(resolver, strip_wildcard(path))?
+            let base = strip_wildcard(path);
+            plan.push_directory(String::new(), 1, FileAttributes::new_dir());
+            let mut counts = FsNodeCounts::default();
+            for entry in src.read_dir_entries(base)? {
+                let entry_path = join_paths(base, &entry.name);
+                let child = plan.collect_vfs_child(src, &entry_path, "", 1, entry.stat)?;
+                counts.dirs += child.dirs;
+                counts.files += child.files;
+                counts.symlinks += child.symlinks;
+                counts.bytes += child.bytes;
+            }
+            counts
         } else {
-            let attr = resolver.read_attributes(path)?;
-            if attr.kind == NodeKind::Regular || attr.kind == NodeKind::Symlink {
-                plan.collect_resolver_file_root(resolver, path, attr)?
+            let stat = src.stat(path)?;
+            if stat.attr.kind == NodeKind::Regular || stat.attr.kind == NodeKind::Symlink {
+                plan.push_directory(String::new(), 1, FileAttributes::new_dir());
+                plan.collect_vfs_file(src, path, "", 1, stat)?
             } else {
-                plan.collect_resolver_dir(resolver, path, "", 1, 0, attr)?
+                plan.collect_vfs_dir(src, path, "", 1, 0, stat.attr)?
             }
         };
         plan.assign_extents(meta, next_lba);
         Ok((plan, counts))
+    }
+
+    fn collect_vfs_child(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+        parent_path: &str,
+        parent_idx: usize,
+        stat: VfsStat,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        match stat.attr.kind {
+            NodeKind::Directory => {
+                self.collect_vfs_dir(src, path, parent_path, parent_idx, 1, stat.attr)
+            }
+            NodeKind::Regular | NodeKind::Symlink => {
+                self.collect_vfs_file(src, path, parent_path, parent_idx, stat)
+            }
+            _ => Err(FsInjectorError::Unsupported("Unsupported VFS entry kind")),
+        }
+    }
+
+    fn collect_vfs_dir(
+        &mut self,
+        src: &mut dyn FsVfs,
+        source_path: &str,
+        parent_path: &str,
+        parent_idx: usize,
+        cur_depth: usize,
+        attr: FileAttributes,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        let name = if cur_depth == 0 {
+            String::new()
+        } else {
+            extract_name_from_path(source_path).to_string()
+        };
+        let full_path = if parent_path.is_empty() {
+            name.clone()
+        } else if name.is_empty() {
+            parent_path.to_string()
+        } else {
+            format!("{}/{}", parent_path, name)
+        };
+        let dir_idx = self.push_directory(name, parent_idx, attr);
+        let mut counts = FsNodeCounts {
+            dirs: 1,
+            ..FsNodeCounts::default()
+        };
+
+        for entry in src.read_dir_entries(source_path)? {
+            let entry_path = join_paths(source_path, &entry.name);
+            let child =
+                self.collect_vfs_child(src, &entry_path, &full_path, dir_idx, entry.stat)?;
+            counts.dirs += child.dirs;
+            counts.files += child.files;
+            counts.symlinks += child.symlinks;
+            counts.bytes += child.bytes;
+        }
+        Ok(counts)
+    }
+
+    fn collect_vfs_file(
+        &mut self,
+        src: &mut dyn FsVfs,
+        source_path: &str,
+        parent_path: &str,
+        parent_idx: usize,
+        stat: VfsStat,
+    ) -> FsInjectorResult<FsNodeCounts> {
+        let name = extract_name_from_path(source_path).to_string();
+        let file_path = if parent_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", parent_path, name)
+        };
+
+        let file_idx = self.files.len();
+        let attr = stat.attr;
+        let f_dt = attr.modified.unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        let f_uid = attr.uid.unwrap_or(0);
+        let f_gid = attr.gid.unwrap_or(0);
+        let (size, mode, target, counts) = if attr.kind == NodeKind::Symlink {
+            let target = src.read_link(source_path)?;
+            let size = target.len() as u64;
+            (
+                size,
+                (attr.mode.unwrap_or(0o777) & 0o7777) | 0o120000,
+                Some(target),
+                FsNodeCounts {
+                    symlinks: 1,
+                    bytes: size,
+                    ..FsNodeCounts::default()
+                },
+            )
+        } else {
+            let size = match stat.size {
+                Some(s) => s,
+                None => src
+                    .open_file(source_path)?
+                    .total_size()
+                    .map_err(FsInjectorError::IO)?,
+            };
+            (
+                size,
+                (attr.mode.unwrap_or(0o644) & 0o7777) | 0o100000,
+                None,
+                FsNodeCounts {
+                    files: 1,
+                    bytes: size,
+                    ..FsNodeCounts::default()
+                },
+            )
+        };
+
+        self.files.push(PlannedFile {
+            path: file_path,
+            source_path: Some(source_path.to_string()),
+            name,
+            size,
+            lba: 0,
+            mode,
+            uid: f_uid,
+            gid: f_gid,
+            mtime: f_dt,
+            is_symlink: target.is_some(),
+            symlink_target: target,
+        });
+        self.directories[parent_idx - 1].file_indices.push(file_idx);
+        Ok(counts)
     }
 
     fn new_with_boot_regions(meta: &IsoMeta) -> FsInjectorResult<(Self, u32)> {
@@ -154,7 +295,16 @@ impl IsoLayoutPlan {
         let mut next_lba = cur_vd_lba;
 
         if let Some(ref efi_bin) = meta.boot_efi {
-            let fat_img = synthesize_efi_fat_image(efi_bin)?;
+            let is_already_fat_image = efi_bin.len() >= 512
+                && matches!(efi_bin[0], 0xEB | 0xE9)
+                && efi_bin[510] == 0x55
+                && efi_bin[511] == 0xAA
+                && (&efi_bin[54..57] == b"FAT" || &efi_bin[82..87] == b"FAT32");
+            let fat_img = if is_already_fat_image {
+                efi_bin.clone()
+            } else {
+                synthesize_efi_fat_image(efi_bin)?
+            };
             let sectors = fat_img.len().div_ceil(ISO_SECTOR_SIZE) as u32;
             plan.efi_boot_image_lba = Some(next_lba);
             plan.efi_boot_image_sectors = sectors;
@@ -370,162 +520,6 @@ impl IsoLayoutPlan {
         }
 
         Ok(dir_idx)
-    }
-
-    fn collect_resolver_root(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        base_path: &str,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.push_directory(String::new(), 1, FileAttributes::new_dir());
-        let mut counts = FsNodeCounts::default();
-        for entry in resolver.read_dir(base_path)? {
-            let entry_path = join_paths(base_path, &entry);
-            let attr = resolver.read_attributes(&entry_path)?;
-            let child_counts = self.collect_resolver_child(resolver, &entry_path, "", 1, attr)?;
-            counts.dirs += child_counts.dirs;
-            counts.files += child_counts.files;
-            counts.symlinks += child_counts.symlinks;
-            counts.bytes += child_counts.bytes;
-        }
-        Ok(counts)
-    }
-
-    fn collect_resolver_file_root(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-        attr: FileAttributes,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        self.push_directory(String::new(), 1, FileAttributes::new_dir());
-        self.collect_resolver_file(resolver, path, "", 1, attr)
-    }
-
-    fn collect_resolver_child(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        path: &str,
-        parent_path: &str,
-        parent_idx: usize,
-        attr: FileAttributes,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        match attr.kind {
-            NodeKind::Directory => {
-                self.collect_resolver_dir(resolver, path, parent_path, parent_idx, 1, attr)
-            }
-            NodeKind::Regular | NodeKind::Symlink => {
-                self.collect_resolver_file(resolver, path, parent_path, parent_idx, attr)
-            }
-            _ => Err(FsInjectorError::Unsupported(
-                "Unsupported resolver entry kind",
-            )),
-        }
-    }
-
-    fn collect_resolver_dir(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        source_path: &str,
-        parent_path: &str,
-        parent_idx: usize,
-        cur_depth: usize,
-        attr: FileAttributes,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        let name = if cur_depth == 0 {
-            String::new()
-        } else {
-            extract_name_from_path(source_path).to_string()
-        };
-        let full_path = if parent_path.is_empty() {
-            name.clone()
-        } else if name.is_empty() {
-            parent_path.to_string()
-        } else {
-            format!("{}/{}", parent_path, name)
-        };
-        let dir_idx = self.push_directory(name, parent_idx, attr);
-        let mut counts = FsNodeCounts {
-            dirs: 1,
-            ..FsNodeCounts::default()
-        };
-
-        for entry in resolver.read_dir(source_path)? {
-            let entry_path = join_paths(source_path, &entry);
-            let attr = resolver.read_attributes(&entry_path)?;
-            let child_counts =
-                self.collect_resolver_child(resolver, &entry_path, &full_path, dir_idx, attr)?;
-            counts.dirs += child_counts.dirs;
-            counts.files += child_counts.files;
-            counts.symlinks += child_counts.symlinks;
-            counts.bytes += child_counts.bytes;
-        }
-
-        Ok(counts)
-    }
-
-    fn collect_resolver_file(
-        &mut self,
-        resolver: &mut dyn FsTreeResolver,
-        source_path: &str,
-        parent_path: &str,
-        parent_idx: usize,
-        attr: FileAttributes,
-    ) -> FsInjectorResult<FsNodeCounts> {
-        let name = extract_name_from_path(source_path).to_string();
-        let file_path = if parent_path.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", parent_path, name)
-        };
-
-        let file_idx = self.files.len();
-        let f_dt = attr.modified.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        let f_uid = attr.uid.unwrap_or(0);
-        let f_gid = attr.gid.unwrap_or(0);
-        let (size, mode, target, counts) = if attr.kind == NodeKind::Symlink {
-            let target = resolver.read_link(source_path)?;
-            let size = target.len() as u64;
-            (
-                size,
-                (attr.mode.unwrap_or(0o777) & 0o7777) | 0o120000,
-                Some(target),
-                FsNodeCounts {
-                    symlinks: 1,
-                    bytes: size,
-                    ..FsNodeCounts::default()
-                },
-            )
-        } else {
-            let mut source = resolver.open_file(source_path)?;
-            let size = source.total_size().map_err(FsInjectorError::IO)?;
-            (
-                size,
-                (attr.mode.unwrap_or(0o644) & 0o7777) | 0o100000,
-                None,
-                FsNodeCounts {
-                    files: 1,
-                    bytes: size,
-                    ..FsNodeCounts::default()
-                },
-            )
-        };
-
-        self.files.push(PlannedFile {
-            path: file_path,
-            source_path: Some(source_path.to_string()),
-            name,
-            size,
-            lba: 0,
-            mode,
-            uid: f_uid,
-            gid: f_gid,
-            mtime: f_dt,
-            is_symlink: attr.kind == NodeKind::Symlink,
-            symlink_target: target,
-        });
-        self.directories[parent_idx - 1].file_indices.push(file_idx);
-
-        Ok(counts)
     }
 
     fn push_directory(&mut self, name: String, parent_idx: usize, attr: FileAttributes) -> usize {

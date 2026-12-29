@@ -9,10 +9,9 @@ use crate::layout::*;
 use ::core::time::Duration;
 use alloc::string::String;
 use alloc::vec::Vec;
-use rimfs::core::allocator::FsHandle;
 use rimfs::core::errors::*;
-use rimfs::core::injector::FsTreeInjector;
-use rimfs::core::resolver::*;
+use rimfs::core::resolver::node::FsNodeCounts;
+use rimfs::core::vfs::FsVfsMut;
 #[cfg(feature = "exfat")]
 use rimfs::exfat::*;
 #[cfg(feature = "ext")]
@@ -22,7 +21,7 @@ use rimfs::fat::*;
 #[cfg(all(feature = "ntfs", feature = "std"))]
 use rimfs::ntfs::NtfsChecker;
 #[cfg(feature = "ntfs")]
-use rimfs::ntfs::{NtfsFormatter, NtfsHandle, NtfsInjector, NtfsMeta};
+use rimfs::ntfs::{NtfsFormatter, NtfsMeta, NtfsVfs};
 use rimio::mem::BoundedRimIO;
 use rimio::{RimIO, RimWriteExt};
 use rimpart::gpt::GptEntry;
@@ -59,28 +58,28 @@ fn merge_counts(dst: &mut FsNodeCounts, src: FsNodeCounts) {
 }
 
 #[allow(dead_code)]
-fn inject_partition_sources<Handle, Injector>(
-    injector: &mut Injector,
+fn inject_partition_sources(
+    vfs: &mut dyn FsVfsMut,
     part: &mut Partition<'_>,
-) -> FsResult<FsNodeCounts>
-where
-    Handle: FsHandle,
-    Injector: FsTreeInjector<Handle>,
-{
+) -> FsResult<FsNodeCounts> {
     let mut counts = FsNodeCounts::default();
 
     if let Some(ref mut root) = part.root {
-        injector.inject_tree(root)?;
-        merge_counts(&mut counts, root.counts());
+        let node_counts = root.counts();
+        vfs.import_node(root, "/")
+            .map_err(|e| rimfs::FsError::Other(e.msg()))?;
+        merge_counts(&mut counts, node_counts);
     }
 
     #[cfg(feature = "std")]
     if let Some(source_path) = &part.source_mountpoint {
-        let mut resolver = rimfs::core::StdResolver::new();
+        let mut src_vfs = rimfs::core::vfs::StdVfs::new();
         let path = source_path.to_str().ok_or(rimfs::FsError::Invalid(
             "Mountpoint path is not valid UTF-8",
         ))?;
-        let source_counts = injector.inject_tree_from_resolver(&mut resolver, path)?;
+        let source_counts = vfs
+            .import_tree(&mut src_vfs, path, "/")
+            .map_err(|e| rimfs::FsError::Other(e.msg()))?;
         merge_counts(&mut counts, source_counts);
     }
 
@@ -195,8 +194,8 @@ pub fn format_inject_fat(
     let mut formatter = FatFormatter::new(&mut bounded, &meta);
     formatter.format(false)?;
 
-    let mut injector = FatInjector::new(&mut bounded, &meta)?;
-    let counts = inject_partition_sources::<FatHandle, _>(&mut injector, part)?;
+    let mut vfs = FatVfs::new_mut(&mut bounded, meta.clone());
+    let counts = inject_partition_sources(&mut vfs, part)?;
 
     #[cfg(feature = "std")]
     {
@@ -245,8 +244,8 @@ pub fn format_inject_exfat(
     let mut formatter = ExFatFormatter::new(&mut bounded, &meta);
     formatter.format(false)?;
 
-    let mut injector = ExFatInjector::new(&mut bounded, &meta)?;
-    let counts = inject_partition_sources::<ExFatHandle, _>(&mut injector, part)?;
+    let mut vfs = ExFatVfs::new_mut(&mut bounded, meta.clone());
+    let counts = inject_partition_sources(&mut vfs, part)?;
 
     #[cfg(feature = "std")]
     {
@@ -292,8 +291,8 @@ pub fn format_inject_ext4(
     let mut formatter = ExtFormatter::new(&mut bounded, &meta);
     formatter.format(false)?;
 
-    let mut injector = ExtInjector::new(&mut bounded, &meta)?;
-    let counts = inject_partition_sources::<ExtHandle, _>(&mut injector, part)?;
+    let mut vfs = ExtVfs::new_mut(&mut bounded, meta.clone());
+    let counts = inject_partition_sources(&mut vfs, part)?;
 
     #[cfg(feature = "std")]
     {
@@ -345,8 +344,8 @@ pub fn format_inject_ntfs(
     let mut formatter = NtfsFormatter::new(&mut bounded, &meta);
     formatter.format(false)?;
 
-    let mut injector = NtfsInjector::new(&mut bounded, &meta)?;
-    let counts = inject_partition_sources::<NtfsHandle, _>(&mut injector, part)?;
+    let mut vfs = NtfsVfs::new_mut(&mut bounded, meta.clone());
+    let counts = inject_partition_sources(&mut vfs, part)?;
 
     #[cfg(feature = "std")]
     {

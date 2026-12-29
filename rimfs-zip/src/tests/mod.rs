@@ -3,16 +3,17 @@ mod reformat;
 pub mod spec_compliance;
 
 use super::*;
+use crate::vfs::ZipVfs;
 use rimfs_core::checker::{FsChecker, VerifyReport};
 use rimfs_core::formatter::FsFormatter;
 use rimfs_core::injector::FsTreeInjector;
-use rimfs_core::resolver::FsTreeResolver;
 use rimfs_core::resolver::attr::FileAttributes;
 use rimfs_core::resolver::node::FsNode;
 use rimfs_core::testing::{
     ExpectedFile, ExpectedLink, assert_dir_entries, assert_dirs, assert_exists, assert_files,
     assert_missing, assert_no_findings, assert_symlinks, basic_tree, file, file_with_attr,
 };
+use rimfs_core::vfs::FsVfs;
 use rimio::{MemRimIO, RimRead, RimWrite};
 
 #[test]
@@ -31,9 +32,9 @@ fn test_zip_format_fits_1k_buffer() {
         .unwrap();
     assert_no_findings(&report);
 
-    let mut resolver = ZipResolver::new(&mut io, &meta);
-    assert!(resolver.exists("/"));
-    assert_dir_entries(&mut resolver, "/", &[]);
+    let mut vfs = ZipVfs::new(&mut io, meta.clone());
+    assert!(vfs.exists("/"));
+    assert_dir_entries(&mut vfs, "/", &[]);
 }
 
 #[test]
@@ -63,13 +64,13 @@ fn test_zip_files_dirs_and_symlinks() {
         .unwrap();
     assert_no_findings(&report);
 
-    let mut resolver = ZipResolver::new(&mut io, &meta);
+    let mut vfs = ZipVfs::new(&mut io, meta.clone());
     assert_exists(
-        &mut resolver,
+        &mut vfs,
         &["hello.txt", "subdir", "subdir/nested.txt", "link_to_hello"],
     );
     assert_files(
-        &mut resolver,
+        &mut vfs,
         &[
             ExpectedFile {
                 path: "hello.txt",
@@ -82,23 +83,19 @@ fn test_zip_files_dirs_and_symlinks() {
         ],
     );
     assert_symlinks(
-        &mut resolver,
+        &mut vfs,
         &[ExpectedLink {
             path: "link_to_hello",
             target: "hello.txt",
         }],
     );
 
-    let attr = resolver.read_attributes("hello.txt").unwrap();
+    let attr = vfs.stat("hello.txt").unwrap().attr;
     assert_eq!(attr.mode, Some(0o100755));
     assert_eq!(attr.uid, Some(1000));
     assert_eq!(attr.gid, Some(1000));
 
-    assert_dir_entries(
-        &mut resolver,
-        "/",
-        &["hello.txt", "subdir", "link_to_hello"],
-    );
+    assert_dir_entries(&mut vfs, "/", &["hello.txt", "subdir", "link_to_hello"]);
 }
 
 #[test]
@@ -177,25 +174,25 @@ fn test_zip_utf8_and_nested_traversal() {
         .unwrap();
     assert_no_findings(&report);
 
-    let mut resolver = ZipResolver::new(&mut io, &meta);
+    let mut vfs = ZipVfs::new(&mut io, meta.clone());
     assert_exists(
-        &mut resolver,
+        &mut vfs,
         &[
             "documents/français/rapport_été.txt",
             "documents/français",
             "documents",
         ],
     );
-    assert_missing(&mut resolver, &["documents/non_existent.txt"]);
+    assert_missing(&mut vfs, &["documents/non_existent.txt"]);
     assert_files(
-        &mut resolver,
+        &mut vfs,
         &[ExpectedFile {
             path: "documents/français/rapport_été.txt",
             bytes: b"Donn\xc3\xa9es d'\xc3\xa9t\xc3\xa9",
         }],
     );
-    assert_dirs(&mut resolver, &["documents/français"]);
-    assert_dir_entries(&mut resolver, "documents", &["français"]);
+    assert_dirs(&mut vfs, &["documents/français"]);
+    assert_dir_entries(&mut vfs, "documents", &["français"]);
 }
 
 #[test]
@@ -204,8 +201,8 @@ fn test_zip_fallible_try_new_and_deflate_symlink() {
     let mut empty_buf = [0u8; 100];
     let mut io = MemRimIO::new(&mut empty_buf);
 
-    // try_new should fail on empty or unformatted buffer
-    let res = ZipResolver::try_new(&mut io, &meta);
+    // open should fail on empty or unformatted buffer
+    let res = ZipVfs::open(&mut io);
     assert!(res.is_err());
 
     // Now test roundtrip of symlink with deflate compression
@@ -223,7 +220,7 @@ fn test_zip_fallible_try_new_and_deflate_symlink() {
     injector.inject_tree(&mut tree).unwrap();
     injector.flush().unwrap();
 
-    let mut resolver = ZipResolver::try_new(&mut io, &meta).unwrap();
-    let link_target = resolver.read_link("link_deflate").unwrap();
+    let mut vfs = ZipVfs::open(&mut io).unwrap();
+    let link_target = vfs.read_link("link_deflate").unwrap();
     assert_eq!(link_target, "target_file.txt");
 }

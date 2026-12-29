@@ -12,13 +12,13 @@ use zerocopy::FromBytes;
 use super::{Finding, FsCheckerResult, VerifyReport};
 pub use crate::core::checker::stats::WalkerStats;
 
-pub struct ExtWalker<'a, IO: RimIO + ?Sized> {
+pub struct ExtWalker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a ExtMeta,
     pub used_inodes_bitmap: Vec<u8>,
 }
 
-impl<'a, IO: RimIO + ?Sized> ExtWalker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> ExtWalker<'a, IO> {
     pub fn new(io: &'a mut IO, meta: &'a ExtMeta) -> Self {
         let inode_bits = meta.inode_count.div_ceil(8) as usize;
         let _block_bits = meta.block_count.div_ceil(8) as usize;
@@ -191,18 +191,18 @@ impl<'a, IO: RimIO + ?Sized> ExtWalker<'a, IO> {
                 continue;
             }
 
-            // Use resolver to read entries
-            let mut resolver = crate::resolver::ExtResolver::new(self.io, self.meta);
-            let entries = match resolver.read_dir_entries(dir_inode) {
-                Ok(e) => e,
-                Err(e) => {
-                    rep.push(Finding::warn(
-                        "WALK.DIR",
-                        format!("Failed to read dir {dir_inode}: {e:?}"),
-                    ));
-                    continue;
-                }
-            };
+            // Read directory entries
+            let entries =
+                match crate::vfs::read_ops::read_dir_entries(self.io, self.meta, dir_inode) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        rep.push(Finding::warn(
+                            "WALK.DIR",
+                            format!("Failed to read dir {dir_inode}: {e:?}"),
+                        ));
+                        continue;
+                    }
+                };
 
             // Validate entries
             for entry in entries {

@@ -5,8 +5,8 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
-use rimfs::core::resolver::FsTreeResolver;
-use rimfs::tar::{TarMeta, TarResolver};
+use rimfs::core::vfs::FsVfs;
+use rimfs::tar::{TarMeta, TarVfs};
 use rimgen::guid::{GuidGenerator, SeededGuidGenerator};
 use rimgen::layout::{Filesystem, Layout, Partition, PartitionKind};
 use rimio::SliceRimIO;
@@ -24,12 +24,10 @@ pub fn make_alpine_layout<'a>(
     let mut guid_gen = SeededGuidGenerator::new(ALPINE_SEED);
     let mut layout = Layout::new(guid_gen.generate_guid());
 
-    let meta = TarMeta::default();
-    let mut tar_io = SliceRimIO::new(tar_bytes);
-    let mut resolver = TarResolver::new(&mut tar_io, &meta);
+    let mut tar_vfs = TarVfs::new(SliceRimIO::new(tar_bytes), TarMeta::default());
 
     // 1. Build EFI System Partition (FAT32)
-    let esp_root = resolver
+    let esp_root = tar_vfs
         .resolve_tree("esp/*")
         .map_err(|e| format!("Failed to parse ESP partition from TAR payload: {e}"))?;
     let esp_part = Partition::new(
@@ -45,7 +43,7 @@ pub fn make_alpine_layout<'a>(
     .with_root(esp_root);
 
     // 2. Build Linux root filesystem (EXT4)
-    let rootfs_root = resolver
+    let rootfs_root = tar_vfs
         .resolve_tree("rootfs/*")
         .map_err(|e| format!("Failed to parse rootfs partition from TAR payload: {e}"))?;
     let rootfs_part = Partition::new(

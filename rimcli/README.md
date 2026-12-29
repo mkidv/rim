@@ -97,6 +97,17 @@ Performs offline structural and reachability verification on filesystems inside 
 rim check disk.img
 ```
 
+### 7. Exploration (`rim ls`, `rim tree`, `rim cat`, `rim stat`) & Interactive Shell (`rim shell`)
+Browse, inspect, extract, and interactively edit disk images and archives (`ZIP`, `TAR`, `ISO 9660`) without mounting:
+
+```bash
+rim ls disk.img:1:/EFI/BOOT
+rim tree disk.qcow2:2:/etc
+rim cat archive.zip:/README.md
+rim shell disk.vhd --sandbox
+rim shell disk.vhd --ui   # requires --features ui (ratatui TUI)
+```
+
 ---
 
 ## Related Documentation

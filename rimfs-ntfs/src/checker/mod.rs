@@ -13,7 +13,7 @@ use crate::mft;
 use crate::types::NtfsBootSector;
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::format;
-use rimio::RimIO;
+use rimio::RimRead;
 use rimio::RimReadStructExt;
 use zerocopy::FromBytes;
 use zerocopy::IntoBytes;
@@ -44,12 +44,12 @@ impl VerifierOptionsLike for NtfsCheckerOptions {
 }
 
 /// NTFS filesystem checker
-pub struct NtfsChecker<'a, IO: RimIO + ?Sized> {
+pub struct NtfsChecker<'a, IO: RimRead + ?Sized> {
     io: &'a mut IO,
     meta: &'a NtfsMeta,
 }
 
-impl<'a, IO: RimIO + ?Sized> NtfsChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> NtfsChecker<'a, IO> {
     /// Create a new NTFS checker
     pub fn new(io: &'a mut IO, meta: &'a NtfsMeta) -> Self {
         Self { io, meta }
@@ -62,8 +62,8 @@ impl<'a, IO: RimIO + ?Sized> NtfsChecker<'a, IO> {
         dir_name: &str,
         rep: &mut VerifyReport,
     ) -> FsCheckerResult<()> {
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
-        index::check_dir_index_with_resolver(self.meta, &mut resolver, mft_num, dir_name, rep)
+        let mut vfs = crate::vfs::NtfsVfs::new(&mut *self.io, self.meta.clone());
+        index::check_dir_index_with_vfs(self.meta, &mut vfs, mft_num, dir_name, rep)
     }
 }
 
@@ -73,7 +73,7 @@ pub mod system;
 #[cfg(test)]
 mod tests;
 
-impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
+impl<'a, IO: RimRead + ?Sized> FsChecker for NtfsChecker<'a, IO> {
     type Options = NtfsCheckerOptions;
 
     fn check_boot(&mut self, _opt: &Self::Options, rep: &mut VerifyReport) -> FsCheckerResult<()> {
@@ -318,8 +318,8 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         }
 
         // Validate $UpCase stream
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
-        match resolver.read_file_stream(MFT_RECORD_UPCASE, None) {
+        let mut vfs = crate::vfs::NtfsVfs::new(&mut *self.io, self.meta.clone());
+        match vfs.read_file_stream(MFT_RECORD_UPCASE, None) {
             Ok(upcase_bytes) => {
                 if upcase_bytes.len() == 131072 {
                     rep.push(Finding::info(
@@ -398,9 +398,9 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         // 1. Scan records 0..16 to collect non-resident runs
         let mut runs_to_check = alloc::vec::Vec::new();
         {
-            let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+            let mut vfs = crate::vfs::NtfsVfs::new(&mut *self.io, self.meta.clone());
             for rec_num in 0..16 {
-                if let Ok(rec) = resolver.read_mft_record(rec_num) {
+                if let Ok(rec) = vfs.read_mft_record(rec_num) {
                     let view = match crate::view::mft_view::MftRecordView::new(&rec) {
                         Ok(v) => v,
                         Err(_) => continue,
@@ -452,7 +452,7 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
         _opt: &Self::Options,
         rep: &mut VerifyReport,
     ) -> FsCheckerResult<()> {
-        let mut resolver = crate::resolver::NtfsResolver::new(self.io, self.meta);
+        let mut vfs = crate::vfs::NtfsVfs::new(&mut *self.io, self.meta.clone());
         let mut queue = vec![MFT_RECORD_ROOT];
         let mut visited = alloc::vec::Vec::new();
         let mut total_entries = 0usize;
@@ -464,16 +464,16 @@ impl<'a, IO: RimIO + ?Sized> FsChecker for NtfsChecker<'a, IO> {
             visited.push(dir_rec);
 
             if dir_rec != MFT_RECORD_ROOT {
-                let _ = index::check_dir_index_with_resolver(
+                let _ = index::check_dir_index_with_vfs(
                     self.meta,
-                    &mut resolver,
+                    &mut vfs,
                     dir_rec,
                     &format!("Directory record {dir_rec}"),
                     rep,
                 );
             }
 
-            match resolver.read_directory_entries(dir_rec) {
+            match vfs.read_directory_entries(dir_rec) {
                 Ok(entries) => {
                     for (_name, child_rec, attr) in entries {
                         total_entries += 1;

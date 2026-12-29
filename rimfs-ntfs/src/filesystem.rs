@@ -11,7 +11,7 @@ use crate::core::{FsInjectorResult, traits::FsFilesystem};
 use crate::formatter::NtfsFormatter;
 use crate::injector::NtfsInjector;
 use crate::meta::NtfsMeta;
-use crate::resolver::NtfsResolver;
+use crate::vfs::NtfsVfs;
 
 /// NTFS filesystem type
 pub struct Ntfs;
@@ -23,7 +23,7 @@ impl<'a> FsFilesystem<'a> for Ntfs {
     type Formatter = NtfsFormatter<'a, dyn RimIO + 'a>;
     type Injector = NtfsInjector<'a, dyn RimIO + 'a>;
     type Checker = NtfsChecker<'a, dyn RimIO + 'a>;
-    type Resolver = NtfsResolver<'a, dyn RimIO + 'a>;
+    type Vfs = NtfsVfs<&'a mut (dyn RimIO + 'a)>;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter {
         NtfsFormatter::new(io, meta)
@@ -40,8 +40,8 @@ impl<'a> FsFilesystem<'a> for Ntfs {
         NtfsChecker::new(io, meta)
     }
 
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver {
-        NtfsResolver::new(io, meta)
+    fn vfs(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Vfs {
+        NtfsVfs::new(io, meta.clone())
     }
 
     fn identifier() -> &'static str {

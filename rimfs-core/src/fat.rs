@@ -363,7 +363,10 @@ impl<'a, M: FatFsMeta> FatDriver<'a, M> {
     }
 
     /// Efficiently scan the entire FAT to count free clusters.
-    pub fn find_next_free<IO: RimIO + ?Sized>(&mut self, io: &mut IO) -> RimIOResult<(usize, u32)> {
+    pub fn find_next_free<IO: RimRead + ?Sized>(
+        &mut self,
+        io: &mut IO,
+    ) -> RimIOResult<(usize, u32)> {
         let start = self.meta.first_data_unit();
         let end = self.meta.last_data_unit();
         let bits = self.meta.bits_per_entry();
@@ -373,37 +376,54 @@ impl<'a, M: FatFsMeta> FatDriver<'a, M> {
         let mut free_count = 0;
         let mut first_free = None;
 
+        let mut buf = [0u8; 4096];
+
         match bits {
             32 => {
                 let start_offset = table_off + (start as u64 * 4);
-                let count = (end - start + 1) as usize;
-                io.read_chunks_streamed::<4, _>(start_offset, count, 16384, |i, bytes| {
-                    let val = u32::from_le_bytes(*bytes) & entry_mask;
-                    if val == 0 {
-                        free_count += 1;
-                        if first_free.is_none() {
-                            first_free = Some(start + i as u32);
+                let total_entries = (end - start + 1) as usize;
+                let mut done = 0usize;
+                while done < total_entries {
+                    let entries_in_chunk = (total_entries - done).min(buf.len() / 4);
+                    let byte_len = entries_in_chunk * 4;
+                    io.read_at(start_offset + (done as u64 * 4), &mut buf[..byte_len])?;
+                    for (j, bytes) in buf[..byte_len].chunks_exact(4).enumerate() {
+                        let val = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                            & entry_mask;
+                        if val == 0 {
+                            free_count += 1;
+                            if first_free.is_none() {
+                                first_free = Some(start + (done + j) as u32);
+                            }
                         }
                     }
-                })?;
+                    done += entries_in_chunk;
+                }
             }
             16 => {
                 let start_offset = table_off + (start as u64 * 2);
-                let count = (end - start + 1) as usize;
-                io.read_chunks_streamed::<2, _>(start_offset, count, 32768, |i, bytes| {
-                    let val = u16::from_le_bytes(*bytes) as u32 & entry_mask;
-                    if val == 0 {
-                        free_count += 1;
-                        if first_free.is_none() {
-                            first_free = Some(start + i as u32);
+                let total_entries = (end - start + 1) as usize;
+                let mut done = 0usize;
+                while done < total_entries {
+                    let entries_in_chunk = (total_entries - done).min(buf.len() / 2);
+                    let byte_len = entries_in_chunk * 2;
+                    io.read_at(start_offset + (done as u64 * 2), &mut buf[..byte_len])?;
+                    for (j, bytes) in buf[..byte_len].chunks_exact(2).enumerate() {
+                        let val = u16::from_le_bytes([bytes[0], bytes[1]]) as u32 & entry_mask;
+                        if val == 0 {
+                            free_count += 1;
+                            if first_free.is_none() {
+                                first_free = Some(start + (done + j) as u32);
+                            }
                         }
                     }
-                })?;
+                    done += entries_in_chunk;
+                }
             }
             _ => {
                 // Fallback for FAT12: use unified FatDriver logic (self.get uses the buffer)
                 for cluster in start..=end {
-                    let val = self.read_entry(io, cluster)?;
+                    let val = self.read_entry_ro(io, cluster)?;
                     if val == 0 {
                         free_count += 1;
                         if first_free.is_none() {

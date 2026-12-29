@@ -28,27 +28,37 @@ graph TD
     COW --> TRAIT
 ```
 
-### The `RimIO` Trait Contract
+### The `RimRead`, `RimWrite`, and `RimIO` Trait Hierarchy
 
-Unlike standard `std::io::Read` and `std::io::Write`, which rely on implicit internal file cursors (`seek`), `RimIO` requires explicit byte offsets for all read and write operations:
+Unlike standard `std::io::Read` and `std::io::Write`, which rely on implicit internal file cursors (`seek`), `rimio` separates positioned read-only and read-write capabilities into composable traits with explicit 64-bit byte offsets:
 
 ```rust
-pub trait RimIO {
-    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult<usize>;
-    fn write_at(&mut self, offset: u64, buf: &[u8]) -> RimIOResult<usize>;
-    fn len(&mut self) -> RimIOResult<u64>;
-    fn flush(&mut self) -> RimIOResult<()>;
+pub trait RimRead {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult;
+    fn total_size(&mut self) -> RimIOResult<u64>;
+}
+
+pub trait RimWrite {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> RimIOResult;
+    fn flush(&mut self) -> RimIOResult;
+}
+
+pub trait RimIO: RimRead + RimWrite {
+    fn set_offset(&mut self, offset: u64) -> u64;
+    fn partition_offset(&self) -> u64;
 }
 ```
 
-This design guarantees:
-- **Thread Safety & Concurrent Isolation**: Independent readers and writers operate without race conditions on shared seek cursors.
-- **Partition Bounding**: [`BoundedRimIO`](../rimio/src/mem.rs) wraps any sub-range $[O, O + L)$ of a disk image, presenting it to filesystem formatters and injectors as an isolated, zero-indexed virtual disk.
-- **Zero Kernel Overhead in Memory**: In-memory synthesis (`MemRimIO`) and slice operations (`SliceRimIO`) incur zero system call overhead.
+This separation guarantees:
+- **Type-Safe Read-Only Access**: Probing (`FsDriver::probe`), read-only VFS instances (`FsDriver::open_read`), file content streams (`FsVfs::open_file`), and read-only integrity checks (`FsChecker::check_read`) take `&mut dyn RimRead` — never requiring write permissions on the underlying backend.
+- **Partition & Stream Bounding**:
+  - [`BoundedRimRead<R>`](../rimio/src/mem.rs) exposes a strictly read-only zero-indexed sub-range `[offset, offset + len)` over any `RimRead` (`no_std`-compatible).
+  - [`BoundedRimIO<T>`](../rimio/src/mem.rs) exposes a mutable zero-indexed sub-range for partition formatting and in-place filesystem mutations.
+- **Streaming Copy Without Full-File Buffering**: [`rimio::copy_range`](../rimio/src/lib.rs) transfers arbitrary `u64` byte spans between any `RimRead` and `RimWrite` using a caller-provided fixed buffer (safe for >4 GiB streams on 32-bit / `wasm32` targets).
 
-### Copy-on-Write Sparse Overlays (`OverlayRimIO`)
+### Copy-on-Write Bounded Sparse Overlays (`OverlayRimIO` & `BorrowedOverlayRimIO`)
 
-[`OverlayRimIO`](../rimio/src/sparse.rs) and `PagedOverlayRimIO` provide a virtual storage layer that wraps any underlying read-only `RimIO` device with an ephemeral in-memory sparse page table:
+[`OverlayRimIO`](../rimio/src/sparse.rs) and [`BorrowedOverlayRimIO`](../rimio/src/sparse.rs) wrap any underlying `RimRead` / `RimIO` backend with an ephemeral in-memory sparse page table (`BTreeMap<u64, Vec<u8>>`):
 
 ```mermaid
 graph TD
@@ -56,11 +66,14 @@ graph TD
     CHECK -- Yes --> RET_MEM["Serve from Memory Page"]
     CHECK -- No --> RET_BASE["Read from Underlying Disk (File/Container)"]
 
-    WRITE["Write Request at Offset Y"] --> STORE["Write to Ephemeral Memory Page Table<br/>(Underlying disk remains untouched)"]
+    WRITE["Write Request at Offset Y"] --> BUDGET{"Within max_bytes<br/>memory budget?"}
+    BUDGET -- Yes --> STORE["Load base page on partial write (propagating I/O errors)<br/>and store dirty page in overlay"]
+    BUDGET -- No --> ERR["Fail closed: RimIOError::OutOfBounds"]
 ```
 
-- **Zero-Write `--dry-run`**: Enables `rim copy --dry-run` to execute complete filesystem allocations, directory tree injections, and metadata updates without modifying a single byte on the physical disk image.
-- **Transactional Rollback**: Changes can be evaluated or discarded instantly by dropping the overlay structure.
+- **Bounded Sandbox Memory**: `with_max_bytes(limit)` caps total dirty overlay RAM (used by `rimdisk::SessionMode::Sandbox` via `SessionOptions::with_sandbox_limit`). Exceeding the cap fails closed without corrupting the base image.
+- **Exact Partial-Page Handling**: Partial writes load the underlying base page (clamped to the exact remaining length on the final page) and propagate read errors rather than silently zero-filling.
+- **Shared Core**: Both standalone overlays (`OverlayRimIO`) and `rimdisk` sandboxes (`BorrowedOverlayRimIO`) share the same page-table implementation.
 
 ---
 

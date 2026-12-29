@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-//! Filesystem test utilities.
-//!
-//! This module provides common helper functions for verifying
-//! the structure and content of a parsed filesystem tree.
+//! Filesystem test utilities backed by [`crate::vfs::FsVfs`].
 
-use crate::{FsResult, resolver::FsTreeResolver};
+use crate::vfs::FsVfs;
+use crate::{FsError, FsResult};
 
 /// Checks if a file exists at the given path.
-///
-/// Returns `Ok(())` if the path exists and is a file, or an `FsError` otherwise.
-pub fn check_file_exists<P: FsTreeResolver>(parser: &mut P, path: &str) -> FsResult {
-    let node = parser.resolve_entry(path)?;
-    if node.is_file() {
+pub fn check_file_exists<P: FsVfs + ?Sized>(vfs: &mut P, path: &str) -> FsResult {
+    let stat = vfs.stat(path).map_err(|e| FsError::Other(e.msg()))?;
+    if stat.is_file() {
         Ok(())
     } else {
         Err("Expected file at path, found dir".into())
@@ -20,11 +16,9 @@ pub fn check_file_exists<P: FsTreeResolver>(parser: &mut P, path: &str) -> FsRes
 }
 
 /// Checks if a directory exists at the given path.
-///
-/// Returns `Ok(())` if the path exists and is a directory, or an `FsError` otherwise.
-pub fn check_dir_exists<P: FsTreeResolver>(parser: &mut P, path: &str) -> FsResult {
-    let node = parser.resolve_entry(path)?;
-    if node.is_dir() {
+pub fn check_dir_exists<P: FsVfs + ?Sized>(vfs: &mut P, path: &str) -> FsResult {
+    let stat = vfs.stat(path).map_err(|e| FsError::Other(e.msg()))?;
+    if stat.is_dir() {
         Ok(())
     } else {
         Err("Expected dir at path, found file".into())
@@ -32,14 +26,12 @@ pub fn check_dir_exists<P: FsTreeResolver>(parser: &mut P, path: &str) -> FsResu
 }
 
 /// Checks if the content of a file at the given path matches `expected_content`.
-///
-/// Returns `Ok(())` if the content matches exactly, or an `FsError` otherwise.
-pub fn check_file_content<P: FsTreeResolver>(
-    parser: &mut P,
+pub fn check_file_content<P: FsVfs + ?Sized>(
+    vfs: &mut P,
     path: &str,
     expected_content: &[u8],
 ) -> FsResult {
-    let content = parser.read_file(path)?;
+    let content = vfs.read_file(path).map_err(|e| FsError::Other(e.msg()))?;
     if content == expected_content {
         Ok(())
     } else {
@@ -50,17 +42,17 @@ pub fn check_file_content<P: FsTreeResolver>(
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
-    use crate::StdResolver;
+    use crate::vfs::StdVfs;
 
     #[test]
     fn test_check_file_and_dir_exists() {
-        let mut parser = StdResolver::new();
+        let mut vfs = StdVfs::new();
 
         // Should succeed if run in a normal project root.
-        check_dir_exists(&mut parser, "src").expect("Expected 'src' to be a directory");
+        check_dir_exists(&mut vfs, "src").expect("Expected 'src' to be a directory");
 
         // This file must exist in rimfs-core after the flattening.
-        check_file_exists(&mut parser, "src/utils/exists_utils.rs")
+        check_file_exists(&mut vfs, "src/utils/exists_utils.rs")
             .expect("Expected exists_utils.rs to exist");
     }
 }

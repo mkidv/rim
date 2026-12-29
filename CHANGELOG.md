@@ -4,6 +4,54 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] - 2026-12-29
+
+> See [`docs/MIGRATION_0_12.md`](docs/MIGRATION_0_12.md) for a step-by-step migration guide from `0.11.x` (`*Resolver` / `StdInjector` / `copy_tree`) to `FsVfs`, `FsVfsMut`, `copy_vfs`, and `rimdisk::DiskSession`.
+
+### Added
+
+*   **Unified VFS & Modular Driver Registry (`rimfs-core`, `rimfs`)**:
+    *   Introduce object-safe, `no_std + alloc` `FsVfs` and `FsVfsMut` traits, `VfsCapabilities`, `VfsStat`, `VfsDirEntry`, `FsDriver`, `FsRegistry`, `VfsMutationGuard`, `MutationState`, and `ProbeMatch`, eliminating any global filesystem enum.
+    *   Add `rimfs::default_registry()` registering all 7 filesystem drivers (`FAT`, `exFAT`, `EXT2/3/4`, `NTFS`, `ISO 9660`, `ZIP`, `TAR`) with strict read-only signature probing and read-only integrity checking via `RimRead`.
+    *   Add `StdVfs` host filesystem backend (`feature = "std"`) with strict root confinement (rejecting `..`, NUL, ADS/drive prefixes, intermediate symlink escapes, and canonical root escapes) and full metadata/symlink support, plus `DryRunVfs` and `no_std + alloc` VFS-to-VFS copy engine (`copy_vfs`, `CopyOptions`, `CopyReport`, `CopyError`, `CopyEvent`).
+    *   Add `FsTreeInjector::inject_tree_from_vfs` (and 2-pass `IsoInjector::inject_tree_from_vfs`) for direct streaming VFS tree injection without intermediate resolver adapters.
+*   **Portable Disk Session Crate (`rimdisk`)**:
+    *   Add new `no_std + alloc` crate `rimdisk` (with optional `std` host file constructors) providing `DiskSession<'a>` over any owned or borrowed `RimRead`/`RimIO` backend (including recursive nesting directly from `vfs.open_file()`, `into_container_bytes`/`export_logical_bytes`/`export_logical_to`), automatic `512` B / `4096` B (`4Kn`) sector detection with fail-closed MBR/GPT corruption reporting, bounded persistent sandbox overlay via `rimio::BorrowedOverlayRimIO` (`SessionMode::Sandbox` + `with_sandbox_limit` + `discard_sandbox`), persistent `open_vfs_read` / `MountedVfsMut` handles with fail-closed `Drop` poison propagation (including abandoned active batches), ergonomic VFS shortcuts, and high-level transfer helpers (`copy_between_sessions`, `copy_from_host`, `copy_to_host`).
+*   **I/O (`rimio`)**: Expose `BoundedRimRead<R>` publicly (`no_std` compatible) alongside `BoundedRimIO<T>` for strictly read-only bounded windows over any `RimRead`.
+*   **Interactive CRUD & Batch Mode Across All Engines**:
+    *   **FAT / exFAT / EXT2/3/4 / NTFS**: Full interactive `FsVfsMut` CRUD (`create_dir`, `write_file` with safe replace, `remove`, `rename`, plus `write_symlink` on EXT), explicit batch mode (`begin_batch` / `commit_batch` / `abort_batch` with best-effort rollback reporting `AbortOutcome::Clean` vs `Poisoned` when writes have already hit storage), block/cluster/inode/MFT record deallocation, and poison-state safety.
+    *   **TAR / ZIP / ISO 9660**: Full `FsVfsMut` CRUD on existing archives (`open_editable`, `open_mut_into`, `rebuild_to`) backed by shared `no_std + alloc` `ArchiveMutationState` (`PathIndex::remove_entry` / `rename_subtree`, bounded 16 MiB `PayloadStore` with optional external scratch `RimIO`, read-your-own-writes in `Ready` state, `O(k)` batch undo log, and `InvalidState` read guard during `BatchActive`):
+        *   **ZIP**: Zero-recompression streaming copy of unchanged compressed payloads + Central Directory / ZIP64 rebuild.
+        *   **TAR**: Streaming USTAR / GNU `@LongLink` reconstruction without whole-archive RAM materialization, rejecting unpreservable PAX/sparse/hardlink entries fail-closed.
+        *   **ISO 9660**: Streaming remastering via `IsoLayoutPlan` / `IsoInjector` preserving Joliet, Rock Ridge, and standard El Torito (BIOS/EFI) boot images (without double-wrapping existing FAT EFI images), while failing closed on hybrid MBR/GPT boot layouts.
+    *   **Archive Editing in `rimdisk` & `rimcli`**: Add `DiskSession::edit_archive_to()` and `DiskSession::edit_archive_file()` (atomic sibling `.rim.tmp` rebuild + `sync_all` + rename) plus `DiskSession::is_archive()`, wired into `rim shell` (`put`, `mkdir`, `rm`, `mv`) and `rim copy` (including `--dry-run` and `--overwrite replace`) for non-destructive ZIP/TAR/ISO editing; add `SessionOptions` explicit sector geometry (`with_sector_size`) and `rimpart::validate_sector_size`.
+    *   **Unified `FsVfsMut` Conformance & 32-bit >4 GiB Verification**: Add `rimfs_core::testing::test_vfs_mut_contract_compliance` wired across FAT12/16/32/RimFAT, exFAT, EXT2/4, and NTFS, plus zero-allocation >4 GiB streaming tests verified on 32-bit `i686`.
+*   **CLI Exploration, Interactive Shell & TUI (`rimcli`)**:
+    *   Add `rim ls`, `rim tree`, `rim cat`, and `rim stat` exploration commands backed by `rimdisk::DiskSession`.
+    *   Add interactive `rim shell` REPL (`parts`, `use`, `info`, `pwd`, `cd`, `ls`, `tree`, `stat`, `cat`, `hexdump`, `get`, `put`, `mkdir`, `rm`, `mv`, `check`) and optional `ratatui` TUI explorer (`rim shell --ui` behind `--features ui`).
+*   **Benchmarks**: Add multi-engine VFS & archive rebuild Criterion benchmark suite (`rimfs/benches/vfs_all_engines_bench.rs`).
+
+### Changed
+
+*   **Performance (`rimfs-fat`, `rimfs-exfat`, `rimfs-ext`, `rimfs-ntfs`, `rimfs-core`)**:
+    *   Eliminate N+1 path walks in `read_dir_entries` across FAT, exFAT, EXT, and NTFS; serve NTFS directory listings directly from `$FILE_NAME` in the directory B-tree index without child MFT reads (7×–18× speedup on 100-entry directory listings).
+    *   Borrow static upcase tables via `UpcaseHandle::Static` in `rimfs-core`, `rimfs-ntfs`, and `rimfs-exfat` to avoid redundant heap allocations.
+*   **Streaming `open_file()` (`rimfs-ext`, `rimfs-ntfs`, `rimfs-tar`, `rimfs-iso`, `rimfs-zip`)**: Return zero-copy bounded-memory `RimRead` streams (`ExtentRimRead` with sparse hole support, `Crc32StoredReader` for ZIP Store, and bounded 32 KiB ring-buffer `DeflateStreamingReader` for ZIP Deflate) instead of buffering whole file payloads in RAM, and lazily cache the ZIP Central Directory index inside `ZipVfs`.
+*   **CLI & Builder Migration (`rimcli`, `rimgen`)**:
+    *   Migrate `rim inspect`, `rim check`, `rim copy` (`copy_vfs` + `DryRunVfs`), and `rimgen` injection onto `FsVfs`, `FsVfsMut`, `FsRegistry`, and `DiskSession`, unlocking `--overwrite replace` on RW disk images and symlink preservation across symlink-capable filesystems.
+
+### Fixed
+
+*   **exFAT (`rimfs-exfat`)**: Flush pending valid directory entries preceding deleted (`0x05`) entries during directory scanning in `ExFatResolver` and `ExFatWalker`; flush FAT entries when freeing cluster chains.
+*   **FAT (`rimfs-fat`)**: Disallow unsafe in-place `overwrite: true` during FAT batch mode to prevent freeing old cluster chains before directory publication.
+*   **EXT4 (`rimfs-ext`)**: Materialize implicit sparse holes in `inode_extents()` so `open_file().read_at()` returns zeros inside sparse gaps (including >4 GiB sparse files) instead of `OutOfBounds`, and enforce `VfsMutationGuard::ensure_readable()` during `BatchActive` across EXT and NTFS.
+*   **32-bit / WASM32 Safety (`rimfs-exfat`, `rimfs-ext`, `rimdisk`)**: Keep file sizes and streaming export chunk lengths strictly in `u64` (`ExFatEntries::size() -> u64`, `DiskSession::export_logical_to` via `rimio::copy_range`, and `ExtVfs` `u64` inode sizes).
+
+### Removed
+
+*   Remove `FsTreeResolver`, `FsResolver`, `FsTreeInjector::inject_tree_from_resolver`, and all public `*Resolver` structs (`FatResolver`, `ExFatResolver`, `ExtResolver`, `NtfsResolver`, `TarResolver`, `ZipResolver`, `IsoResolver`) — making `FsVfs` / `FsVfsMut` the sole public filesystem abstraction across the workspace (internal read helpers moved to `vfs::read_ops`, `FsFilesystem::Resolver` replaced by `FsFilesystem::Vfs`).
+*   Remove legacy `StdResolver`, `StdInjector`, `SubpathInjector`, `DryRunStdInjector`, and `copy_tree` in favor of `StdVfs`, `DryRunVfs`, `copy_vfs`, and `FsTreeInjector::inject_tree_from_vfs`.
+
 ## [0.11.0] - 2026-12-28
 
 ### Added

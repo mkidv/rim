@@ -4,6 +4,8 @@
 
 #[cfg(feature = "alloc")]
 use alloc::{boxed::Box, collections::BTreeMap};
+#[cfg(feature = "alloc")]
+use core::borrow::{Borrow, BorrowMut};
 
 #[cfg(feature = "alloc")]
 use crate::{RimIO, RimIOError, RimIOResult, RimIOSetLen, RimRead, RimWrite};
@@ -19,6 +21,10 @@ pub type PagedSparseRimIO<const PAGE_SIZE: usize> = SparseRimIOImpl<PAGE_SIZE>;
 pub type OverlayRimIO<R> = OverlayRimIOImpl<R, DEFAULT_SPARSE_PAGE_SIZE>;
 
 pub type PagedOverlayRimIO<R, const PAGE_SIZE: usize> = OverlayRimIOImpl<R, PAGE_SIZE>;
+
+#[cfg(feature = "alloc")]
+pub type BorrowedOverlayRimIO<'p, R, const PAGE_SIZE: usize = DEFAULT_SPARSE_PAGE_SIZE> =
+    OverlayRimIOImpl<R, PAGE_SIZE, &'p mut BTreeMap<u64, Box<[u8]>>>;
 
 /// Sparse in-memory implementation of [`RimIO`].
 ///
@@ -350,11 +356,16 @@ impl<const PAGE_SIZE: usize> RimIOSetLen for SparseRimIOImpl<PAGE_SIZE> {
 /// - disposable working sessions on read-only block devices.
 #[cfg(feature = "alloc")]
 #[derive(Debug)]
-pub struct OverlayRimIOImpl<R, const PAGE_SIZE: usize = DEFAULT_SPARSE_PAGE_SIZE> {
+pub struct OverlayRimIOImpl<
+    R,
+    const PAGE_SIZE: usize = DEFAULT_SPARSE_PAGE_SIZE,
+    P = BTreeMap<u64, Box<[u8]>>,
+> {
     base: R,
-    pages: BTreeMap<u64, Box<[u8]>>,
+    pages: P,
     partition_offset: u64,
     logical_len: u64,
+    max_bytes: Option<u64>,
 }
 
 #[cfg(feature = "alloc")]
@@ -368,6 +379,7 @@ impl<R: RimRead, const PAGE_SIZE: usize> OverlayRimIOImpl<R, PAGE_SIZE> {
             pages: BTreeMap::new(),
             partition_offset: 0,
             logical_len,
+            max_bytes: None,
         }
     }
 
@@ -380,7 +392,50 @@ impl<R: RimRead, const PAGE_SIZE: usize> OverlayRimIOImpl<R, PAGE_SIZE> {
             pages: BTreeMap::new(),
             partition_offset,
             logical_len,
+            max_bytes: None,
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'p, R: RimRead, const PAGE_SIZE: usize>
+    OverlayRimIOImpl<R, PAGE_SIZE, &'p mut BTreeMap<u64, Box<[u8]>>>
+{
+    /// Creates an overlay backed by an externally owned page table, allowing dirty pages
+    /// to persist across multiple views or sessions.
+    pub fn new_borrowed(
+        base: R,
+        logical_len: u64,
+        pages: &'p mut BTreeMap<u64, Box<[u8]>>,
+    ) -> Self {
+        assert!(PAGE_SIZE > 0, "OverlayRimIO page size must be non-zero");
+
+        Self {
+            base,
+            pages,
+            partition_offset: 0,
+            logical_len,
+            max_bytes: None,
+        }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<R: RimRead, const PAGE_SIZE: usize, P> OverlayRimIOImpl<R, PAGE_SIZE, P>
+where
+    P: Borrow<BTreeMap<u64, Box<[u8]>>> + BorrowMut<BTreeMap<u64, Box<[u8]>>>,
+{
+    /// Configures an optional upper bound in bytes for dirty overlay pages.
+    #[inline]
+    pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the configured memory limit for dirty overlay pages, if any.
+    #[inline]
+    pub const fn max_bytes(&self) -> Option<u64> {
+        self.max_bytes
     }
 
     /// Absolute logical length of the overlay storage.
@@ -392,13 +447,13 @@ impl<R: RimRead, const PAGE_SIZE: usize> OverlayRimIOImpl<R, PAGE_SIZE> {
     /// Number of modified sparse pages allocated in memory.
     #[inline]
     pub fn allocated_pages(&self) -> usize {
-        self.pages.len()
+        self.pages.borrow().len()
     }
 
     /// Approximate payload bytes allocated in memory.
     #[inline]
     pub fn allocated_bytes(&self) -> u64 {
-        (self.pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
+        (self.pages.borrow().len() as u64).saturating_mul(PAGE_SIZE as u64)
     }
 
     /// Reference to the underlying base storage.
@@ -422,7 +477,19 @@ impl<R: RimRead, const PAGE_SIZE: usize> OverlayRimIOImpl<R, PAGE_SIZE> {
     /// Discards all in-memory modifications, reverting the overlay to match `base`.
     #[inline]
     pub fn clear(&mut self) {
-        self.pages.clear();
+        self.pages.borrow_mut().clear();
+    }
+
+    #[inline]
+    fn check_page_budget(&self) -> RimIOResult {
+        if let Some(limit) = self.max_bytes {
+            let next_bytes = ((self.pages.borrow().len() as u64).saturating_add(1))
+                .saturating_mul(PAGE_SIZE as u64);
+            if next_bytes > limit {
+                return Err(RimIOError::Other("Overlay memory limit exceeded"));
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -456,10 +523,24 @@ impl<R: RimRead, const PAGE_SIZE: usize> OverlayRimIOImpl<R, PAGE_SIZE> {
     fn new_page() -> Box<[u8]> {
         alloc::vec![0u8; PAGE_SIZE].into_boxed_slice()
     }
+
+    fn load_base_page(&mut self, base_offset: u64, valid_len: usize) -> RimIOResult<Box<[u8]>>
+    where
+        R: RimRead,
+    {
+        let mut page = Self::new_page();
+        if valid_len > 0 {
+            self.base.read_at(base_offset, &mut page[..valid_len])?;
+        }
+        Ok(page)
+    }
 }
 
 #[cfg(feature = "alloc")]
-impl<R: RimRead, const PAGE_SIZE: usize> RimRead for OverlayRimIOImpl<R, PAGE_SIZE> {
+impl<R: RimRead, const PAGE_SIZE: usize, P> RimRead for OverlayRimIOImpl<R, PAGE_SIZE, P>
+where
+    P: Borrow<BTreeMap<u64, Box<[u8]>>> + BorrowMut<BTreeMap<u64, Box<[u8]>>>,
+{
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
         let absolute_offset = self.absolute_offset(offset)?;
         self.check_bounds(absolute_offset, buf.len())?;
@@ -474,7 +555,7 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimRead for OverlayRimIOImpl<R, PAGE_SI
 
             let chunk_len = (PAGE_SIZE - page_offset).min(buf.len() - dst_pos);
 
-            if let Some(page) = self.pages.get(&page_index) {
+            if let Some(page) = self.pages.borrow().get(&page_index) {
                 buf[dst_pos..dst_pos + chunk_len]
                     .copy_from_slice(&page[page_offset..page_offset + chunk_len]);
             } else {
@@ -495,7 +576,10 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimRead for OverlayRimIOImpl<R, PAGE_SI
 }
 
 #[cfg(feature = "alloc")]
-impl<R: RimRead, const PAGE_SIZE: usize> RimWrite for OverlayRimIOImpl<R, PAGE_SIZE> {
+impl<R: RimRead, const PAGE_SIZE: usize, P> RimWrite for OverlayRimIOImpl<R, PAGE_SIZE, P>
+where
+    P: Borrow<BTreeMap<u64, Box<[u8]>>> + BorrowMut<BTreeMap<u64, Box<[u8]>>>,
+{
     fn write_at(&mut self, offset: u64, data: &[u8]) -> RimIOResult {
         let absolute_offset = self.absolute_offset(offset)?;
         self.check_bounds(absolute_offset, data.len())?;
@@ -510,18 +594,22 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimWrite for OverlayRimIOImpl<R, PAGE_S
 
             let chunk_len = (PAGE_SIZE - page_offset).min(data.len() - src_pos);
 
-            let page = if let Some(existing) = self.pages.get_mut(&page_index) {
-                existing
-            } else {
-                let mut new_page = Self::new_page();
-                if chunk_len < PAGE_SIZE {
-                    let base_offset = page_index * page_size;
-                    let _ = self.base.read_at(base_offset, &mut new_page);
-                }
-                self.pages.insert(page_index, new_page);
-                self.pages.get_mut(&page_index).unwrap()
-            };
+            if !self.pages.borrow().contains_key(&page_index) {
+                self.check_page_budget()?;
+                let base_offset = page_index
+                    .checked_mul(page_size)
+                    .ok_or(RimIOError::OutOfBounds)?;
+                let valid_len =
+                    self.logical_len.saturating_sub(base_offset).min(page_size) as usize;
+                let new_page = if chunk_len < valid_len {
+                    self.load_base_page(base_offset, valid_len)?
+                } else {
+                    Self::new_page()
+                };
+                self.pages.borrow_mut().insert(page_index, new_page);
+            }
 
+            let page = self.pages.borrow_mut().get_mut(&page_index).unwrap();
             page[page_offset..page_offset + chunk_len]
                 .copy_from_slice(&data[src_pos..src_pos + chunk_len]);
 
@@ -561,18 +649,18 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimWrite for OverlayRimIOImpl<R, PAGE_S
             let local_start = (zero_start - page_start) as usize;
             let local_end = (zero_end - page_start) as usize;
 
-            let page = if let Some(existing) = self.pages.get_mut(&page_index) {
-                existing
-            } else {
-                let mut new_page = Self::new_page();
-                if local_start > 0 || local_end < PAGE_SIZE {
-                    let base_offset = page_index * page_size;
-                    let _ = self.base.read_at(base_offset, &mut new_page);
-                }
-                self.pages.insert(page_index, new_page);
-                self.pages.get_mut(&page_index).unwrap()
-            };
+            if !self.pages.borrow().contains_key(&page_index) {
+                self.check_page_budget()?;
+                let valid_len = self.logical_len.saturating_sub(page_start).min(page_size) as usize;
+                let new_page = if local_start > 0 || local_end < valid_len {
+                    self.load_base_page(page_start, valid_len)?
+                } else {
+                    Self::new_page()
+                };
+                self.pages.borrow_mut().insert(page_index, new_page);
+            }
 
+            let page = self.pages.borrow_mut().get_mut(&page_index).unwrap();
             page[local_start..local_end].fill(0);
         }
 
@@ -586,7 +674,10 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimWrite for OverlayRimIOImpl<R, PAGE_S
 }
 
 #[cfg(feature = "alloc")]
-impl<R: RimRead, const PAGE_SIZE: usize> RimIO for OverlayRimIOImpl<R, PAGE_SIZE> {
+impl<R: RimRead, const PAGE_SIZE: usize, P> RimIO for OverlayRimIOImpl<R, PAGE_SIZE, P>
+where
+    P: Borrow<BTreeMap<u64, Box<[u8]>>> + BorrowMut<BTreeMap<u64, Box<[u8]>>>,
+{
     #[inline]
     fn set_offset(&mut self, partition_offset: u64) -> u64 {
         self.partition_offset = partition_offset;
@@ -600,7 +691,10 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimIO for OverlayRimIOImpl<R, PAGE_SIZE
 }
 
 #[cfg(feature = "alloc")]
-impl<R: RimRead, const PAGE_SIZE: usize> RimIOSetLen for OverlayRimIOImpl<R, PAGE_SIZE> {
+impl<R: RimRead, const PAGE_SIZE: usize, P> RimIOSetLen for OverlayRimIOImpl<R, PAGE_SIZE, P>
+where
+    P: Borrow<BTreeMap<u64, Box<[u8]>>> + BorrowMut<BTreeMap<u64, Box<[u8]>>>,
+{
     fn set_len(&mut self, new_len: u64) -> RimIOResult {
         let new_absolute_len = self
             .partition_offset
@@ -609,7 +703,7 @@ impl<R: RimRead, const PAGE_SIZE: usize> RimIOSetLen for OverlayRimIOImpl<R, PAG
 
         let page_size = Self::page_size_u64();
         let first_removed_page = new_absolute_len.div_ceil(page_size);
-        self.pages.split_off(&first_removed_page);
+        self.pages.borrow_mut().split_off(&first_removed_page);
 
         self.logical_len = new_absolute_len;
         Ok(())
@@ -739,4 +833,55 @@ fn test_overlay_rimio_partition_offset() {
 
     // Base data remains untouched
     assert!(base_data.iter().all(|&b| b == 0xAA));
+}
+
+#[test]
+fn test_overlay_rimio_partial_last_page_preserves_base_bytes() {
+    // Non-page-aligned logical length (5000 bytes: page 0 = 4096 B, page 1 = 904 B)
+    let mut base_data = alloc::vec![0x5Au8; 5000];
+    let mut base_io = crate::MemRimIO::new(&mut base_data);
+    let mut overlay = OverlayRimIOImpl::<_, 4096>::new(&mut base_io, 5000);
+
+    // Partial write inside the trailing partial page [4096..5000)
+    overlay.write_at(4200, &[0xCC; 16]).unwrap();
+
+    let mut tail = alloc::vec![0u8; 904];
+    overlay.read_at(4096, &mut tail).unwrap();
+    assert!(tail[..104].iter().all(|&b| b == 0x5A));
+    assert!(tail[104..120].iter().all(|&b| b == 0xCC));
+    assert!(tail[120..].iter().all(|&b| b == 0x5A));
+
+    // Partial zero_at inside the same trailing partial page must also preserve untouched bytes
+    overlay.zero_at(4204, 4).unwrap();
+    let mut check = [0u8; 16];
+    overlay.read_at(4200, &mut check).unwrap();
+    assert_eq!(&check[0..4], &[0xCC; 4]);
+    assert_eq!(&check[4..8], &[0x00; 4]);
+    assert_eq!(&check[8..16], &[0xCC; 8]);
+}
+
+#[test]
+fn test_overlay_rimio_propagates_base_read_error_on_partial_write() {
+    struct FailingRead;
+    impl RimRead for FailingRead {
+        fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> RimIOResult {
+            Err(RimIOError::Other("injected base read failure"))
+        }
+        fn total_size(&mut self) -> RimIOResult<u64> {
+            Ok(8192)
+        }
+    }
+
+    let mut overlay = OverlayRimIOImpl::<_, 4096>::new(FailingRead, 8192);
+    let err = overlay.write_at(16, &[0xFF; 4]).unwrap_err();
+    assert!(matches!(err, RimIOError::Other(_)));
+    assert_eq!(
+        overlay.allocated_pages(),
+        0,
+        "failed base page load must not cache a zeroed page"
+    );
+
+    let err_zero = overlay.zero_at(16, 4).unwrap_err();
+    assert!(matches!(err_zero, RimIOError::Other(_)));
+    assert_eq!(overlay.allocated_pages(), 0);
 }

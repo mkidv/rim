@@ -7,6 +7,10 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -23,7 +27,7 @@ jobs:
         os:
           - ubuntu-latest
           - windows-latest
-          - macos-latest
+          - macos-15-intel
 
     runs-on: ${{ matrix.os }}
 
@@ -364,10 +368,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown, x86_64-unknown-uefi
       - uses: Swatinem/rust-cache@v2
-      - name: Check pure no_std (rimio, rimpart)
-        run: cargo check -p rimio -p rimpart --no-default-features --target wasm32-unknown-unknown
-      - name: Check portable core (alloc + fs engines on wasm32)
-        run: cargo check -p rimio -p rimpart -p rimfs-core -p rimfs-fat -p rimfs-exfat -p rimfs-ext -p rimfs-ntfs -p rimfs-tar -p rimfs-zip -p rimfs-iso -p rimfs -p rimgen --no-default-features --features "alloc,fat,exfat,ext,ntfs,tar,zip,iso" --target wasm32-unknown-unknown
+      - name: Check pure no_std (rimio, rimpart, rimimg)
+        run: cargo check -p rimio -p rimpart -p rimimg --no-default-features --target wasm32-unknown-unknown
+      - name: Check portable core (alloc + fs engines + rimimg + rimdisk on wasm32)
+        run: cargo check -p rimio -p rimpart -p rimimg -p rimfs-core -p rimfs-fat -p rimfs-exfat -p rimfs-ext -p rimfs-ntfs -p rimfs-tar -p rimfs-zip -p rimfs-iso -p rimfs -p rimgen -p rimdisk --no-default-features --features "alloc,fat,exfat,ext,ntfs,tar,zip,iso" --target wasm32-unknown-unknown
       - name: Check UEFI full-stack integration
         run: cargo check -p uefi-synth --target x86_64-unknown-uefi
       - name: Check WASM browser synthesis
