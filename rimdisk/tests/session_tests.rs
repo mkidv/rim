@@ -243,7 +243,7 @@ fn disk_session_from_vec_into_vec_and_sandbox_export() {
             false,
         )
         .unwrap();
-    let exported = rw_session.into_vec().unwrap();
+    let exported = rw_session.into_container_bytes().unwrap();
 
     let mut reopened = DiskSession::from_vec(exported, SessionMode::ReadOnly, None).unwrap();
     assert_eq!(
@@ -251,7 +251,8 @@ fn disk_session_from_vec_into_vec_and_sandbox_export() {
         b"saved in vec"
     );
 
-    // 2. Sandbox mode: into_vec() materializes dirty overlay pages into the exported image
+    // 2. Sandbox mode: into_container_bytes() rejects dirty overlay, while export_logical_bytes()
+    // and streaming export_logical_to() materialize dirty overlay pages into a logical RAW image.
     let base = make_fat32_bytes(33 * 1024 * 1024, "SBX_EXP");
     let mut sbx = DiskSession::from_vec(base, SessionMode::Sandbox, None).unwrap();
     sbx.write_file_bytes(
@@ -262,7 +263,16 @@ fn disk_session_from_vec_into_vec_and_sandbox_export() {
         false,
     )
     .unwrap();
-    let materialized = sbx.into_vec().unwrap();
+    let materialized = sbx.export_logical_bytes().unwrap();
+
+    let mut streamed = vec![0u8; materialized.len()];
+    let written = sbx
+        .export_logical_to(&mut MemRimIO::new(&mut streamed))
+        .unwrap();
+    assert_eq!(written as usize, materialized.len());
+    assert_eq!(streamed, materialized);
+
+    assert!(sbx.into_container_bytes().is_err());
 
     let mut verify = DiskSession::from_vec(materialized, SessionMode::ReadOnly, None).unwrap();
     assert_eq!(
@@ -405,7 +415,7 @@ fn nested_disk_session_opens_image_directly_from_vfs_open_file() {
             false,
         )
         .unwrap();
-    let inner_img = inner_builder.into_vec().unwrap();
+    let inner_img = inner_builder.into_container_bytes().unwrap();
 
     // 2. Embed the inner .img inside an outer FAT32 disk session.
     let outer_bytes = make_fat32_bytes(33 * 1024 * 1024, "OUTER");
@@ -433,4 +443,75 @@ fn nested_disk_session_opens_image_directly_from_vfs_open_file() {
         nested_session.read_file(None, "/secret.txt").unwrap(),
         b"inside nested disk image!"
     );
+}
+
+#[test]
+fn dropping_mounted_vfs_mut_with_dirty_active_batch_poisons_session() {
+    let bytes = make_fat32_bytes(33 * 1024 * 1024, "BATCHDRP");
+    let mut session = DiskSession::from_vec(bytes, SessionMode::ReadWrite, None).unwrap();
+
+    {
+        let mut vfs = session.open_vfs_mut(None).unwrap();
+        vfs.begin_batch().unwrap();
+        let mut r = rimio::SliceRimIO::new(b"partial batch payload");
+        vfs.write_file(
+            "/uncommitted.txt",
+            &mut r,
+            21,
+            &FileAttributes::new_file(),
+            false,
+        )
+        .unwrap();
+        // Dropped without commit_batch() or abort_batch()!
+    }
+
+    assert!(
+        session.is_poisoned(),
+        "dropping MountedVfsMut with a dirty active batch must fail closed and poison the session"
+    );
+    assert!(matches!(
+        session.open_vfs_read(None),
+        Err(DiskError::Poisoned)
+    ));
+}
+
+#[test]
+fn disk_session_detects_corrupted_gpt_and_valid_legacy_mbr() {
+    // 1. Protective MBR + corrupted GPT header must fail instead of silently falling back to raw.
+    let mut bad_gpt = vec![0u8; 512 * 2048];
+    {
+        let mut io = MemRimIO::new(&mut bad_gpt);
+        rimpart::mbr::write_mbr_protective(&mut io, 2048).unwrap();
+    }
+    let err = DiskSession::from_vec(bad_gpt, SessionMode::ReadOnly, None)
+        .err()
+        .expect("corrupted GPT must not be silently treated as a raw volume");
+    assert!(matches!(err, DiskError::Partition(_)));
+
+    // 2. Valid Legacy MBR with a FAT12 partition is detected and readable.
+    let part_start_lba = 2048u32;
+    let part_sectors = 2880u32; // 1.44 MiB
+    let total_sectors = (part_start_lba + part_sectors + 64) as usize;
+    let mut mbr_disk = vec![0u8; total_sectors * 512];
+    {
+        let mut io = MemRimIO::new(&mut mbr_disk);
+        let mut table = rimpart::mbr::Mbr::new_empty();
+        table.entries[0] =
+            rimpart::mbr::MbrEntry::new(0x80, [0; 3], 0x01, [0; 3], part_start_lba, part_sectors);
+        rimpart::mbr::write_mbr(&mut io, &table).unwrap();
+
+        let part_offset = part_start_lba as u64 * 512;
+        let part_len = part_sectors as u64 * 512;
+        let meta = FatMeta::new_fat12(part_len, Some("MBRFAT")).unwrap();
+        let mut bounded = rimio::BoundedRimIO::new(&mut io, part_offset, part_len);
+        FatFormatter::new(&mut bounded, &meta)
+            .format(false)
+            .unwrap();
+    }
+
+    let mut session = DiskSession::from_vec(mbr_disk, SessionMode::ReadOnly, None).unwrap();
+    assert!(session.is_partitioned());
+    let summary = session.summarize_partitions().unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].fs_identifier, "FAT12");
 }

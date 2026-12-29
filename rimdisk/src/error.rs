@@ -9,6 +9,7 @@ use core::fmt;
 use rimfs::core::vfs::{CopyError, FsVfsError};
 use rimimg::RimImgError;
 use rimio::RimIOError;
+use rimpart::PartError;
 
 /// Result alias for `rimdisk` operations.
 pub type DiskResult<T = ()> = Result<T, DiskError>;
@@ -18,6 +19,7 @@ pub type DiskResult<T = ()> = Result<T, DiskError>;
 pub enum DiskError {
     IO(RimIOError),
     Image(RimImgError),
+    Partition(PartError),
     Vfs(FsVfsError),
     Copy(CopyError),
     InvalidPartition { requested: usize, available: usize },
@@ -34,6 +36,7 @@ impl fmt::Display for DiskError {
         match self {
             Self::IO(e) => write!(f, "I/O error: {e}"),
             Self::Image(e) => write!(f, "Image container error: {e}"),
+            Self::Partition(e) => write!(f, "Partition table error: {e}"),
             Self::Vfs(e) => write!(f, "Filesystem error: {e}"),
             Self::Copy(e) => write!(f, "Copy error: {e}"),
             Self::InvalidPartition {
@@ -87,6 +90,12 @@ impl From<RimIOError> for DiskError {
 impl From<RimImgError> for DiskError {
     fn from(e: RimImgError) -> Self {
         Self::Image(e)
+    }
+}
+
+impl From<PartError> for DiskError {
+    fn from(e: PartError) -> Self {
+        Self::Partition(e)
     }
 }
 

@@ -523,6 +523,17 @@ where
     fn new_page() -> Box<[u8]> {
         alloc::vec![0u8; PAGE_SIZE].into_boxed_slice()
     }
+
+    fn load_base_page(&mut self, base_offset: u64, valid_len: usize) -> RimIOResult<Box<[u8]>>
+    where
+        R: RimRead,
+    {
+        let mut page = Self::new_page();
+        if valid_len > 0 {
+            self.base.read_at(base_offset, &mut page[..valid_len])?;
+        }
+        Ok(page)
+    }
 }
 
 #[cfg(feature = "alloc")]
@@ -585,11 +596,16 @@ where
 
             if !self.pages.borrow().contains_key(&page_index) {
                 self.check_page_budget()?;
-                let mut new_page = Self::new_page();
-                if chunk_len < PAGE_SIZE {
-                    let base_offset = page_index * page_size;
-                    let _ = self.base.read_at(base_offset, &mut new_page);
-                }
+                let base_offset = page_index
+                    .checked_mul(page_size)
+                    .ok_or(RimIOError::OutOfBounds)?;
+                let valid_len =
+                    self.logical_len.saturating_sub(base_offset).min(page_size) as usize;
+                let new_page = if chunk_len < valid_len {
+                    self.load_base_page(base_offset, valid_len)?
+                } else {
+                    Self::new_page()
+                };
                 self.pages.borrow_mut().insert(page_index, new_page);
             }
 
@@ -635,11 +651,12 @@ where
 
             if !self.pages.borrow().contains_key(&page_index) {
                 self.check_page_budget()?;
-                let mut new_page = Self::new_page();
-                if local_start > 0 || local_end < PAGE_SIZE {
-                    let base_offset = page_index * page_size;
-                    let _ = self.base.read_at(base_offset, &mut new_page);
-                }
+                let valid_len = self.logical_len.saturating_sub(page_start).min(page_size) as usize;
+                let new_page = if local_start > 0 || local_end < valid_len {
+                    self.load_base_page(page_start, valid_len)?
+                } else {
+                    Self::new_page()
+                };
                 self.pages.borrow_mut().insert(page_index, new_page);
             }
 
@@ -816,4 +833,55 @@ fn test_overlay_rimio_partition_offset() {
 
     // Base data remains untouched
     assert!(base_data.iter().all(|&b| b == 0xAA));
+}
+
+#[test]
+fn test_overlay_rimio_partial_last_page_preserves_base_bytes() {
+    // Non-page-aligned logical length (5000 bytes: page 0 = 4096 B, page 1 = 904 B)
+    let mut base_data = alloc::vec![0x5Au8; 5000];
+    let mut base_io = crate::MemRimIO::new(&mut base_data);
+    let mut overlay = OverlayRimIOImpl::<_, 4096>::new(&mut base_io, 5000);
+
+    // Partial write inside the trailing partial page [4096..5000)
+    overlay.write_at(4200, &[0xCC; 16]).unwrap();
+
+    let mut tail = alloc::vec![0u8; 904];
+    overlay.read_at(4096, &mut tail).unwrap();
+    assert!(tail[..104].iter().all(|&b| b == 0x5A));
+    assert!(tail[104..120].iter().all(|&b| b == 0xCC));
+    assert!(tail[120..].iter().all(|&b| b == 0x5A));
+
+    // Partial zero_at inside the same trailing partial page must also preserve untouched bytes
+    overlay.zero_at(4204, 4).unwrap();
+    let mut check = [0u8; 16];
+    overlay.read_at(4200, &mut check).unwrap();
+    assert_eq!(&check[0..4], &[0xCC; 4]);
+    assert_eq!(&check[4..8], &[0x00; 4]);
+    assert_eq!(&check[8..16], &[0xCC; 8]);
+}
+
+#[test]
+fn test_overlay_rimio_propagates_base_read_error_on_partial_write() {
+    struct FailingRead;
+    impl RimRead for FailingRead {
+        fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> RimIOResult {
+            Err(RimIOError::Other("injected base read failure"))
+        }
+        fn total_size(&mut self) -> RimIOResult<u64> {
+            Ok(8192)
+        }
+    }
+
+    let mut overlay = OverlayRimIOImpl::<_, 4096>::new(FailingRead, 8192);
+    let err = overlay.write_at(16, &[0xFF; 4]).unwrap_err();
+    assert!(matches!(err, RimIOError::Other(_)));
+    assert_eq!(
+        overlay.allocated_pages(),
+        0,
+        "failed base page load must not cache a zeroed page"
+    );
+
+    let err_zero = overlay.zero_at(16, 4).unwrap_err();
+    assert!(matches!(err_zero, RimIOError::Other(_)));
+    assert_eq!(overlay.allocated_pages(), 0);
 }

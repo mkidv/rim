@@ -120,15 +120,43 @@ impl core::fmt::Display for DiskInfo {
     }
 }
 
-/// Main scan: detects MBR (empty/protective/legacy), GPT, and partitions
+/// Detects whether sector 0 is a raw filesystem Volume Boot Record (FAT/exFAT/NTFS)
+/// rather than a partition table MBR (since VBRs share the trailing `0x55AA` signature).
+#[cfg(feature = "alloc")]
+fn looks_like_filesystem_vbr(sec0: &[u8; 512]) -> bool {
+    // exFAT and NTFS OEM identifiers at offset 3..11
+    if &sec0[3..11] == b"EXFAT   " || &sec0[3..11] == b"NTFS    " {
+        return true;
+    }
+    // FAT12/16/32 jump instruction + standard FS type string at offset 54 or 82
+    if matches!(sec0[0], 0xEB | 0xE9) && (&sec0[54..57] == b"FAT" || &sec0[82..87] == b"FAT32") {
+        return true;
+    }
+    false
+}
+
+#[cfg(feature = "alloc")]
+fn mbr_type_to_kind(part_type: u8) -> GptPartitionKind {
+    match part_type {
+        0xEF => GptPartitionKind::Esp,
+        0x83 => GptPartitionKind::Linux,
+        0x82 => GptPartitionKind::Swap,
+        0x01 | 0x04 | 0x06 | 0x07 | 0x0B | 0x0C | 0x0E => GptPartitionKind::Data,
+        _ => GptPartitionKind::Unknown([0u8; 16]),
+    }
+}
+
+/// Main scan: detects MBR (empty/protective/legacy), GPT, and partitions.
 #[cfg(feature = "alloc")]
 pub fn scan_disk_with_sector<IO: RimRead + ?Sized>(
     io: &mut IO,
     sector_size: u64,
 ) -> PartResult<DiskInfo> {
+    let mut sec0 = [0u8; 512];
+    io.read_at(0, &mut sec0)?;
     let mbr: Mbr = io.read_struct(0)?;
     let mbr_kind = {
-        if mbr.signature != mbr::MBR_SIGNATURE {
+        if mbr.signature != mbr::MBR_SIGNATURE || looks_like_filesystem_vbr(&sec0) {
             MbrKind::Empty
         } else if mbr.entries.iter().any(|e| e.part_type == PROTECTIVE_GPT) {
             MbrKind::Protective
@@ -139,7 +167,7 @@ pub fn scan_disk_with_sector<IO: RimRead + ?Sized>(
         }
     };
 
-    // If GPT present, read header+entries (with or without validations)
+    // If GPT or Legacy MBR present, validate and collect partitions
     let mut gpt_header: Option<GptHeader> = None;
     let mut parts: Vec<PartitionInfo> = Vec::new();
 
@@ -175,6 +203,63 @@ pub fn scan_disk_with_sector<IO: RimRead + ?Sized>(
                 attrs: e.attributes.get(),
                 name: gpt::decode_gpt_name(&name),
             });
+        }
+    } else if matches!(mbr_kind, MbrKind::Legacy) {
+        let total_sectors = io.total_size().ok().map(|b| b / sector_size);
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+
+        for (idx, e) in mbr.entries.iter().enumerate() {
+            if e.part_type == 0 {
+                continue;
+            }
+            if e.boot_flag != 0x00 && e.boot_flag != 0x80 {
+                return Err(MbrError::InvalidBootFlag { got: e.boot_flag }.into());
+            }
+            let start_lba = e.start_lba.get() as u64;
+            let sectors = e.sectors.get() as u64;
+            if start_lba == 0 || sectors == 0 {
+                return Err(MbrError::ZeroSectors.into());
+            }
+            let end_lba = start_lba
+                .checked_add(sectors - 1)
+                .ok_or(PartError::Other("MBR end_lba overflow"))?;
+            if let Some(total) = total_sectors
+                && end_lba >= total
+            {
+                return Err(PartError::Other("MBR partition exceeds disk bounds"));
+            }
+            let start_bytes = start_lba
+                .checked_mul(sector_size)
+                .ok_or(PartError::Other("start_bytes overflow"))?;
+            let size_bytes = sectors
+                .checked_mul(sector_size)
+                .ok_or(PartError::Other("size_bytes overflow"))?;
+
+            ranges.push((start_lba, end_lba));
+            parts.push(PartitionInfo {
+                index: idx,
+                kind: mbr_type_to_kind(e.part_type),
+                unique_guid: [0u8; 16],
+                start_lba,
+                end_lba,
+                start_bytes,
+                size_bytes,
+                attrs: e.boot_flag as u64,
+                name: format!("MBR #{} (0x{:02X})", idx + 1, e.part_type),
+            });
+        }
+
+        ranges.sort_unstable_by_key(|r| r.0);
+        for w in ranges.windows(2) {
+            if w[1].0 <= w[0].1 {
+                return Err(MbrError::Overlap {
+                    a_start: w[0].0,
+                    a_end: w[0].1,
+                    b_start: w[1].0,
+                    b_end: w[1].1,
+                }
+                .into());
+            }
         }
     }
 
@@ -284,5 +369,47 @@ mod tests {
         // Display (smoke)
         #[cfg(feature = "std")]
         println!("{info}");
+    }
+
+    #[test]
+    fn scan_legacy_mbr_builds_partitions_and_rejects_overlap() {
+        let mut buf = alloc::vec![0u8; 512 * 10_000];
+        let mut io = rimio::prelude::MemRimIO::new(&mut buf);
+
+        let mut table = Mbr::new_empty();
+        table.entries[0] = mbr::MbrEntry::new(0x80, [0; 3], 0x0C, [0; 3], 2048, 2048);
+        table.entries[1] = mbr::MbrEntry::new(0x00, [0; 3], 0x83, [0; 3], 4096, 4096);
+        mbr::write_mbr(&mut io, &table).unwrap();
+
+        let info = scan_disk(&mut io).unwrap();
+        assert!(matches!(info.mbr_kind, MbrKind::Legacy));
+        assert!(info.gpt_header.is_none());
+        assert_eq!(info.partitions.len(), 2);
+        assert_eq!(info.partitions[0].start_lba, 2048);
+        assert_eq!(info.partitions[0].size_bytes, 2048 * 512);
+        assert_eq!(info.partitions[1].start_lba, 4096);
+        assert_eq!(info.partitions[1].size_bytes, 4096 * 512);
+
+        // Overlapping MBR entries must fail scan instead of being ignored
+        table.entries[1] = mbr::MbrEntry::new(0x00, [0; 3], 0x83, [0; 3], 3000, 4096);
+        mbr::write_mbr(&mut io, &table).unwrap();
+        assert!(scan_disk(&mut io).is_err());
+    }
+
+    #[test]
+    fn scan_raw_fat32_vbr_is_not_misclassified_as_legacy_mbr() {
+        let mut buf = alloc::vec![0u8; 512 * 256];
+        buf[0] = 0xEB;
+        buf[1] = 0x58;
+        buf[2] = 0x90;
+        buf[82..87].copy_from_slice(b"FAT32");
+        buf[510] = 0x55;
+        buf[511] = 0xAA;
+        // Put non-zero bytes in the MBR partition table region to ensure VBR check wins
+        buf[450] = 0x0C;
+        let mut io = rimio::prelude::MemRimIO::new(&mut buf);
+        let info = scan_disk(&mut io).unwrap();
+        assert!(matches!(info.mbr_kind, MbrKind::Empty));
+        assert!(info.partitions.is_empty());
     }
 }

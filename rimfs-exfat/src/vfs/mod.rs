@@ -163,7 +163,7 @@ impl<IO: RimRead> ExFatVfs<IO> {
         Ok(entry)
     }
 
-    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
+    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, u64)> {
         self.ensure_read_upcase()?;
         self.dir_streams.clear();
         let trimmed = path.trim().trim_matches(['/', '\\']);
@@ -171,7 +171,11 @@ impl<IO: RimRead> ExFatVfs<IO> {
             return Ok((true, self.meta.root_unit(), 0));
         }
         let entry = walk_path(self, path)?.ok_or(FsVfsError::NotFound)?;
-        Ok((entry.is_dir(), entry.first_cluster(), entry.size()))
+        Ok((
+            entry.is_dir(),
+            entry.first_cluster(),
+            entry.stream.data_length.get(),
+        ))
     }
 
     pub(crate) fn read_dir_entries_raw(&mut self, path: &str) -> FsVfsResult<Vec<ExFatEntries>> {
@@ -323,14 +327,14 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
         if entry.is_dir() {
             return Err(FsVfsError::IsADirectory);
         }
-        let size = entry.size();
+        let size = entry.stream.data_length.get();
         if size == 0 {
             return Ok(Box::new(rimio::SliceRimIO::new(&[])));
         }
         let first_cluster = entry.first_cluster();
         let mut extents = Vec::new();
         let cs = self.meta.bytes_per_cluster as u64;
-        let total_size = size as u64;
+        let total_size = size;
 
         if entry.stream.is_contiguous() {
             let phys = self.meta.unit_offset(first_cluster);

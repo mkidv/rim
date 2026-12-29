@@ -86,11 +86,11 @@ impl<IO: RimRead> ExtVfs<IO> {
         Ok(Self::new_mut(io, meta))
     }
 
-    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
+    pub(crate) fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, u64)> {
         match walk_path(self, path)? {
             Some(entry) => {
                 let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, entry.inode)?;
-                let size = read_ops::inode_size(&inode_buf) as usize;
+                let size = read_ops::inode_size(&inode_buf);
                 Ok((entry.is_dir(), entry.inode, size))
             }
             None => Ok((true, EXT_ROOT_INODE, 0)),
@@ -212,12 +212,11 @@ impl<IO: RimRead> FsVfs for ExtVfs<IO> {
             return Ok(Box::new(rimio::SliceRimIO::new(&[])));
         }
         let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, inode)?;
-        let total_size = size as u64;
-        let extents = read_ops::inode_extents(&mut self.io, &self.meta, &inode_buf, total_size)?;
+        let extents = read_ops::inode_extents(&mut self.io, &self.meta, &inode_buf, size)?;
         Ok(Box::new(rimio::extent::ExtentRimRead::new(
             &mut self.io,
             extents,
-            total_size,
+            size,
         )))
     }
 

@@ -183,7 +183,7 @@ pub(crate) fn read_block_map<IO: RimRead + ?Sized>(
     io: &mut IO,
     meta: &ExtMeta,
     inode_buf: &[u8],
-    size: usize,
+    size: u64,
 ) -> FsResolverResult<Vec<u32>> {
     let map = BlockMapArray::ref_from_bytes(
         inode_buf
@@ -192,12 +192,13 @@ pub(crate) fn read_block_map<IO: RimRead + ?Sized>(
     )
     .map_err(|_| FsResolverError::Invalid("Failed to read block map"))?;
 
-    let block_size = meta.block_size as usize;
-    let ptrs_per_block = block_size / 4;
+    let block_size = meta.block_size as u64;
+    let ptrs_per_block = (meta.block_size as usize) / 4;
     let dbl_ptrs = ptrs_per_block * ptrs_per_block;
     let trpl_ptrs = dbl_ptrs * ptrs_per_block;
 
-    let blocks_count = size.div_ceil(block_size);
+    let blocks_count = usize::try_from(size.div_ceil(block_size))
+        .map_err(|_| FsResolverError::Invalid("Block count exceeds addressable memory"))?;
     let mut blocks = Vec::with_capacity(blocks_count);
 
     // 1. Direct Blocks (0..12)
@@ -387,7 +388,7 @@ pub(crate) fn read_file_content<IO: RimRead + ?Sized>(
         }
     } else {
         // Block Map
-        let blocks = read_block_map(io, meta, &inode_buf, size)?;
+        let blocks = read_block_map(io, meta, &inode_buf, size as u64)?;
         for blk in blocks {
             if blk == 0 {
                 block_offsets.push(None);
@@ -450,7 +451,7 @@ pub(crate) fn read_dir_entries<IO: RimRead + ?Sized>(
         }
     } else {
         // Block Map
-        let blocks = read_block_map(io, meta, &inode_buf, dir_size)?;
+        let blocks = read_block_map(io, meta, &inode_buf, dir_size as u64)?;
         for blk in blocks {
             if blk != 0 {
                 offsets.push(blk as u64 * block_size as u64);
@@ -553,7 +554,7 @@ pub(crate) fn find_in_dir<IO: RimRead + ?Sized>(
             }
         }
     } else {
-        let blocks = read_block_map(io, meta, &inode_buf, dir_size)?;
+        let blocks = read_block_map(io, meta, &inode_buf, dir_size as u64)?;
         for blk in blocks {
             if blk != 0 {
                 offsets.push(blk as u64 * block_size as u64);
@@ -643,7 +644,7 @@ pub(crate) fn inode_extents<IO: RimRead + ?Sized>(
             });
         }
     } else {
-        let blocks = read_block_map(io, meta, inode_buf, total_size as usize)?;
+        let blocks = read_block_map(io, meta, inode_buf, total_size)?;
         let mut logical_offset = 0u64;
         for blk in blocks {
             if logical_offset >= total_size {
@@ -939,8 +940,13 @@ mod tests {
 
         let ptrs_per_block = 4096 / 4;
         let triple_indirect_start = 12 + ptrs_per_block + ptrs_per_block * ptrs_per_block;
-        let blocks =
-            read_block_map(&mut io, &meta, &inode, (triple_indirect_start + 1) * 4096).unwrap();
+        let blocks = read_block_map(
+            &mut io,
+            &meta,
+            &inode,
+            ((triple_indirect_start + 1) * 4096) as u64,
+        )
+        .unwrap();
         assert_eq!(blocks[triple_indirect_start], 400);
         assert!(blocks.contains(&400));
     }

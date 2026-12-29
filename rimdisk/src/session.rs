@@ -26,14 +26,17 @@ use core::ops::{Deref, DerefMut};
 
 use rimfs::core::checker::VerifyReport;
 use rimfs::core::resolver::attr::FileAttributes;
-use rimfs::core::vfs::{FsRegistry, FsVfs, FsVfsMut, VfsDirEntry, VfsStat};
+use rimfs::core::vfs::{
+    AbortOutcome, FsRegistry, FsVfs, FsVfsMut, MutationState, VfsDirEntry, VfsStat,
+};
 use rimimg::{ImageFormat, open_image_io, open_image_read_io};
 use rimio::prelude::{
     BorrowedOverlayRimIO, BoundedRimIO, BoundedRimRead, DEFAULT_SPARSE_PAGE_SIZE, RimIO, RimRead,
-    SliceRimIO,
+    RimWrite, SliceRimIO,
 };
 #[cfg(feature = "std")]
 use rimio::prelude::{FileRimIO, ReadOnlyFileRimIO};
+use rimpart::mbr::MbrKind;
 use rimpart::scan_disk_with_sector;
 use rimpart::scanner::{DiskInfo, PartitionInfo};
 
@@ -91,16 +94,29 @@ impl<'a> SessionBackend<'a> {
     }
 }
 
-fn auto_scan_disk(io: &mut dyn RimRead) -> Option<DiskInfo> {
+fn auto_scan_disk(io: &mut dyn RimRead) -> DiskResult<Option<DiskInfo>> {
+    if io.total_size().unwrap_or(0) < 512 {
+        return Ok(None);
+    }
     // Try standard 512-byte sectors first, then 4096-byte (4Kn) Advanced Format sectors.
+    // Distinguish raw volumes (MbrKind::Empty -> Ok(None)) from detected-but-corrupted tables (Err).
+    let mut last_err = None;
     for sector_size in [512u64, 4096u64] {
-        if let Ok(info) = scan_disk_with_sector(io, sector_size)
-            && !info.partitions.is_empty()
-        {
-            return Some(info);
+        match scan_disk_with_sector(io, sector_size) {
+            Ok(info) if !info.partitions.is_empty() => return Ok(Some(info)),
+            Ok(info) if matches!(info.mbr_kind, MbrKind::Empty) => return Ok(None),
+            Ok(_) => {}
+            Err(err) => {
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
+            }
         }
     }
-    None
+    if let Some(err) = last_err {
+        return Err(DiskError::Partition(err));
+    }
+    Ok(None)
 }
 
 /// Persistent mutable VFS handle opened on a [`DiskSession`] partition.
@@ -131,6 +147,12 @@ impl<'a> DerefMut for MountedVfsMut<'a> {
 
 impl Drop for MountedVfsMut<'_> {
     fn drop(&mut self) {
+        if self.vfs.mutation_state() == MutationState::BatchActive {
+            match self.vfs.abort_batch() {
+                Ok(AbortOutcome::Clean) => {}
+                _ => *self.session_poisoned = true,
+            }
+        }
         if self.vfs.is_poisoned() {
             *self.session_poisoned = true;
         }
@@ -291,7 +313,7 @@ impl<'a> DiskSession<'a> {
             let mut img_io = open_image_read_io(backend.as_read_mut())?;
             let format = img_io.format();
             let logical_len = img_io.total_size().unwrap_or(backing_size);
-            let scan = auto_scan_disk(&mut img_io);
+            let scan = auto_scan_disk(&mut img_io)?;
             (format, logical_len, scan)
         };
 
@@ -333,45 +355,75 @@ impl<'a> DiskSession<'a> {
     /// Re-scans the partition table using an explicit logical sector size (e.g. `512`, `2048`, `4096`).
     pub fn rescan_with_sector_size(&mut self, sector_size: u64) -> DiskResult<()> {
         let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-        self.scan = scan_disk_with_sector(&mut img_io, sector_size)
-            .ok()
-            .filter(|s| !s.partitions.is_empty());
+        let info = scan_disk_with_sector(&mut img_io, sector_size)?;
+        self.scan = (!info.partitions.is_empty()).then_some(info);
         Ok(())
     }
 
-    /// Consumes a session created with [`DiskSession::from_vec`] and returns the underlying `Vec<u8>`.
+    /// Consumes a session created with [`DiskSession::from_vec`] and returns the original container
+    /// `Vec<u8>` buffer.
     ///
-    /// In `Sandbox` mode with dirty pages on a `Raw` image, returns the materialized logical image
-    /// including all sandbox modifications.
-    pub fn into_vec(mut self) -> DiskResult<Vec<u8>> {
+    /// Returns an error if the session has unmaterialized `Sandbox` modifications — use
+    /// [`DiskSession::export_logical_bytes`] or [`DiskSession::export_logical_to`] to export
+    /// the modified logical image, or [`DiskSession::discard_sandbox`] first.
+    pub fn into_container_bytes(self) -> DiskResult<Vec<u8>> {
         if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
-            return self.export_logical_bytes();
+            return Err(DiskError::Unsupported(
+                "Sandbox session has dirty overlay pages; use export_logical_bytes()/export_logical_to() or discard_sandbox() first",
+            ));
         }
         match self.backend {
             SessionBackend::Memory(mem) => Ok(mem.into_vec()),
             _ => Err(DiskError::Unsupported(
-                "into_vec is only supported for sessions created via DiskSession::from_vec",
+                "into_container_bytes is only supported for sessions created via DiskSession::from_vec",
             )),
         }
     }
 
-    /// Exports the full logical disk image bytes (applying any dirty sandbox overlay pages).
+    /// Streams the full logical RAW disk image (applying any dirty sandbox overlay pages) into `dst`
+    /// using a bounded 64 KiB scratch buffer without allocating the entire disk in memory.
+    ///
+    /// Returns the total number of bytes written.
+    pub fn export_logical_to(&mut self, dst: &mut dyn RimWrite) -> DiskResult<u64> {
+        self.ensure_not_poisoned()?;
+        let total = self.logical_len;
+        let chunk_size = (64 * 1024usize).min(usize::try_from(total).unwrap_or(64 * 1024));
+        let mut buf = vec![0u8; chunk_size];
+        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
+        let mut offset = 0u64;
+
+        if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
+            let mut overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+                &mut img_io,
+                total,
+                &mut self.sandbox_pages,
+            );
+            while offset < total {
+                let to_copy = ((total - offset) as usize).min(buf.len());
+                overlay.read_at(offset, &mut buf[..to_copy])?;
+                dst.write_at(offset, &buf[..to_copy])?;
+                offset += to_copy as u64;
+            }
+        } else {
+            while offset < total {
+                let to_copy = ((total - offset) as usize).min(buf.len());
+                img_io.read_at(offset, &mut buf[..to_copy])?;
+                dst.write_at(offset, &buf[..to_copy])?;
+                offset += to_copy as u64;
+            }
+        }
+        dst.flush()?;
+        Ok(total)
+    }
+
+    /// Exports the full logical RAW disk image bytes (applying any dirty sandbox overlay pages).
     pub fn export_logical_bytes(&mut self) -> DiskResult<Vec<u8>> {
         self.ensure_not_poisoned()?;
         let len = usize::try_from(self.logical_len)
             .map_err(|_| DiskError::Unsupported("Logical image exceeds addressable memory"))?;
         let mut out = vec![0u8; len];
-        let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-        if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
-            let mut overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
-                &mut img_io,
-                self.logical_len,
-                &mut self.sandbox_pages,
-            );
-            overlay.read_at(0, &mut out)?;
-        } else {
-            img_io.read_at(0, &mut out)?;
-        }
+        let mut mem = rimio::MemRimIO::new(&mut out);
+        self.export_logical_to(&mut mem)?;
         Ok(out)
     }
 

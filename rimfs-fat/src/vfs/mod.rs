@@ -151,9 +151,9 @@ impl<IO: RimRead> FatVfs<IO> {
         Ok(())
     }
 
-    fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, usize)> {
+    fn resolve_entry_info(&mut self, path: &str) -> FsVfsResult<(bool, u32, u64)> {
         match walk_path(self, path)? {
-            Some(entry) => Ok((entry.is_dir(), entry.first_cluster(), entry.size())),
+            Some(entry) => Ok((entry.is_dir(), entry.first_cluster(), entry.size() as u64)),
             None => Ok((true, self.meta.root_unit(), 0)),
         }
     }
@@ -282,7 +282,7 @@ impl<IO: RimRead> FsVfs for FatVfs<IO> {
         let cs = self.meta.unit_size();
         let mut extents = Vec::new();
         let mut logical_offset = 0u64;
-        let total_size = size as u64;
+        let total_size = size;
 
         let mut cur = ClusterCursor::new_safe(&self.meta, first_cluster);
         cur.for_each_run(&mut self.io, |_io, start, len| {
