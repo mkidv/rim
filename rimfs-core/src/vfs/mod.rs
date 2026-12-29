@@ -25,6 +25,7 @@ pub mod dry_run;
 pub mod errors;
 pub mod path;
 pub mod registry;
+pub mod staging;
 #[cfg(feature = "std")]
 pub mod std_vfs;
 pub mod types;
@@ -39,6 +40,9 @@ pub use dry_run::DryRunVfs;
 pub use errors::{FsVfsError, FsVfsResult};
 pub use path::{is_ancestor_or_same_dir, normalize_vfs_path, split_parent_and_name};
 pub use registry::{FsDriver, FsRegistry};
+pub use staging::{
+    ArchiveMutationState, DEFAULT_STAGING_BUDGET, PayloadStore, StagedEntry, StagedSlice,
+};
 #[cfg(feature = "std")]
 pub use std_vfs::StdVfs;
 pub use types::{
