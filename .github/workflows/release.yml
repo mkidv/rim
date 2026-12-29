@@ -23,7 +23,7 @@ jobs:
             os: windows-latest
             targets: "x86_64-pc-windows-msvc"
           - label: macos
-            os: macos-latest
+            os: macos-15-intel
             targets: "x86_64-apple-darwin,aarch64-apple-darwin"
     runs-on: ${{ matrix.os }}
     steps:
