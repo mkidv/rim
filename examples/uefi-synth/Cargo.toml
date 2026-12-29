@@ -24,3 +24,6 @@ rimio = { version = "0.12.0", path = "../../rimio", default-features = false, fe
 rimpart = { version = "0.12.0", path = "../../rimpart", default-features = false, features = ["alloc"] }
 rimfs = { version = "0.12.0", path = "../../rimfs", default-features = false, features = ["alloc", "fat", "ext", "ntfs", "exfat", "tar"] }
 rimgen = { version = "0.12.0", path = "../../rimgen", default-features = false, features = ["alloc", "fat", "ext", "ntfs", "exfat"] }
+
+[lints]
+workspace = true

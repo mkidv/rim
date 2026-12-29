@@ -32,11 +32,9 @@ license = "MIT"
 authors = ["Killian Massa (Mki) <contact@mki.dev>"]
 repository = "https://github.com/mkidv/rim"
 homepage = "https://mki.dev/rim"
-keywords = ["filesystem", "disk-image", "ext4", "ntfs", "gpt"]
 categories = ["filesystem", "embedded", "no-std", "development-tools"]
 
 [workspace.dependencies]
-rimcli = { path = "rimcli", version = "0.12.0", default-features = false }
 rimdisk = { path = "rimdisk", version = "0.12.0", default-features = false }
 rimfs = { path = "rimfs", version = "0.12.0", default-features = false }
 rimfs-core = { path = "rimfs-core", version = "0.12.0", default-features = false }

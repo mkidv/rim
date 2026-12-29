@@ -32,3 +32,6 @@ required-features = ["host"]
 [dev-dependencies]
 rimfs-fat = { version = "0.12.0", path = "../../rimfs-fat", default-features = false, features = ["alloc"] }
 rimfs-ext = { version = "0.12.0", path = "../../rimfs-ext", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true
