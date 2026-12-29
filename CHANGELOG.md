@@ -4,6 +4,14 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.2] - 2026-12-29
+
+### Fixed
+
+*   **Windows Raw Device Dismount (`rimhost`)**: Retry `FSCTL_LOCK_VOLUME` politely (3 attempts, 150 ms apart) and force `FSCTL_DISMOUNT_VOLUME` even when Windows Explorer or Defender holds stale volume handles, then re-attempt `FSCTL_LOCK_VOLUME`.
+*   **Mid-Build Partition Rescan (`rimhost`)**: Remove `notify_partition_table_changed()` from `RawDeviceRimIO::flush()` (keeping it on `Drop`) so the OS does not rescan a half-written partition table during multi-stage builds.
+*   **Backup GPT Sector Count (`rimpart`)**: Compute `GptHeader::total_sectors()` as `current_lba.max(backup_lba) + 1` (and reuse it in `validate_full_disk`) so backup GPT headers report the true disk sector count instead of `2`.
+
 ## [0.12.1] - 2026-12-29
 
 ### Added

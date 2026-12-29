@@ -388,13 +388,27 @@ pub(super) fn open_raw_drive(
                 open_win_handle(&vol_path, GENERIC_READ | GENERIC_WRITE, 0).with_context(|| {
                     format!("Failed to open volume '{vol_path}' for locking (run as Administrator)")
                 })?;
-            ioctl_no_data(owned.0, FSCTL_LOCK_VOLUME).with_context(|| {
-                format!(
-                    "FSCTL_LOCK_VOLUME failed on '{vol_path}' (close open files/Explorer windows)"
-                )
-            })?;
+
+            // Try to lock politely first (Explorer/Indexer often release handles within ~300ms).
+            let mut locked = false;
+            for attempt in 0..3 {
+                if ioctl_no_data(owned.0, FSCTL_LOCK_VOLUME).is_ok() {
+                    locked = true;
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+
+            // Force dismount even if lock was denied (invalidates stale Explorer/Defender handles,
+            // matching Rufus/Ventoy2Disk behavior on Windows).
             ioctl_no_data(owned.0, FSCTL_DISMOUNT_VOLUME)
                 .with_context(|| format!("FSCTL_DISMOUNT_VOLUME failed on '{vol_path}'"))?;
+
+            if !locked {
+                let _ = ioctl_no_data(owned.0, FSCTL_LOCK_VOLUME);
+            }
             locks.push(owned);
         }
     }
