@@ -219,6 +219,195 @@ pub(crate) fn validate_pvd<IO: RimRead + ?Sized>(io: &mut IO) -> FsResolverResul
     Ok(())
 }
 
+/// Inspects an existing ISO 9660 image to construct an [`crate::meta::IsoMeta`] suitable for
+/// faithful remastering, failing closed on hybrid MBR/GPT boot sectors, multisession images,
+/// or unsupported El Torito boot catalog structures.
+pub(crate) fn inspect_editable_iso<IO: RimRead + ?Sized>(
+    io: &mut IO,
+) -> FsResolverResult<crate::meta::IsoMeta> {
+    let total_size = io.total_size().unwrap_or(0);
+
+    // 1. Fail closed on hybrid MBR/GPT structures in System Area (sectors 0..16)
+    let mut sys0 = [0u8; 512];
+    if io.read_at(0, &mut sys0).is_ok()
+        && sys0[510] == 0x55
+        && sys0[511] == 0xAA
+        && sys0[446..510].iter().any(|&b| b != 0)
+    {
+        return Err(FsResolverError::Unsupported);
+    }
+    let mut gpt_sig = [0u8; 8];
+    if (io.read_at(512, &mut gpt_sig).is_ok() && &gpt_sig == b"EFI PART")
+        || (io.read_at(4096, &mut gpt_sig).is_ok() && &gpt_sig == b"EFI PART")
+    {
+        return Err(FsResolverError::Unsupported);
+    }
+
+    // 2. Parse Primary Volume Descriptor (sector 16)
+    let pvd: IsoVolumeDescriptor = io.read_struct(16 * ISO_SECTOR_SIZE as u64)?;
+    if &pvd.standard_id != ISO_STANDARD_ID || pvd.kind != VD_PRIMARY {
+        return Err(FsResolverError::Invalid("Not a valid ISO 9660 image"));
+    }
+
+    let volume_id = core::str::from_utf8(&pvd.volume_id)
+        .unwrap_or("RIM_ISO")
+        .trim_end_matches([' ', '\0'])
+        .to_string();
+    let publisher = core::str::from_utf8(&pvd.publisher_id)
+        .unwrap_or("RIM")
+        .trim_end_matches([' ', '\0'])
+        .to_string();
+    let application_id = core::str::from_utf8(&pvd.application_id)
+        .unwrap_or("RIM STORAGE SYNTHESIZER")
+        .trim_end_matches([' ', '\0'])
+        .to_string();
+
+    // 3. Walk volume descriptor set (starting at sector 17)
+    let mut enable_joliet = false;
+    let mut catalog_lba: Option<u32> = None;
+    let mut lba: u64 = 17;
+    let mut vd = [0u8; ISO_SECTOR_SIZE];
+    loop {
+        if lba >= 64 || io.read_at(lba * ISO_SECTOR_SIZE as u64, &mut vd).is_err() {
+            return Err(FsResolverError::Invalid(
+                "Missing ISO volume descriptor terminator",
+            ));
+        }
+        if &vd[1..6] != ISO_STANDARD_ID {
+            return Err(FsResolverError::Invalid(
+                "Invalid ISO volume descriptor signature",
+            ));
+        }
+        match vd[0] {
+            VD_TERMINATOR => break,
+            VD_SUPPLEMENTARY => {
+                if &vd[88..91] == JOLIET_ESCAPE_UCS2_LVL3 {
+                    enable_joliet = true;
+                } else {
+                    // Non-Joliet supplementary descriptor (e.g. Enhanced / ISO 9660:1999)
+                    return Err(FsResolverError::Unsupported);
+                }
+            }
+            VD_BOOT_RECORD => {
+                let boot = IsoBootDescriptor::ref_from_bytes(&vd)
+                    .map_err(|_| FsResolverError::Invalid("Invalid ISO boot descriptor"))?;
+                if &boot.system_id != EL_TORITO_SYS_ID || catalog_lba.is_some() {
+                    return Err(FsResolverError::Unsupported);
+                }
+                let cat = boot.catalog_lba.get();
+                if cat == 0 {
+                    return Err(FsResolverError::Invalid("Invalid El Torito catalog LBA"));
+                }
+                catalog_lba = Some(cat);
+            }
+            _ => return Err(FsResolverError::Unsupported),
+        }
+        lba += 1;
+    }
+
+    // 4. Inspect El Torito Boot Catalog if present (only preserve no-emulation BIOS + EFI images)
+    const MAX_BOOT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    let mut boot_bios: Option<Vec<u8>> = None;
+    let mut boot_efi: Option<Vec<u8>> = None;
+
+    if let Some(cat_lba) = catalog_lba {
+        let mut cat_buf = [0u8; ISO_SECTOR_SIZE];
+        io.read_at(checked_iso_offset(cat_lba)?, &mut cat_buf)?;
+
+        let validation = IsoBootValidationEntry::ref_from_bytes(&cat_buf[..32])
+            .map_err(|_| FsResolverError::Invalid("Invalid boot validation entry"))?;
+        if validation.header_id != 1 || validation.key != [0x55, 0xAA] {
+            return Err(FsResolverError::Unsupported);
+        }
+
+        let mut read_boot_image = |platform_id: u8,
+                                   entry: &IsoCatalogBootEntry|
+         -> FsResolverResult<()> {
+            if entry.boot_indicator != 0x88 || entry.media_type != 0 {
+                return Err(FsResolverError::Unsupported);
+            }
+            let img_lba = entry.image_lba.get();
+            let sec_512 = entry.sector_count.get() as u64;
+            if img_lba == 0 || sec_512 == 0 {
+                return Err(FsResolverError::Unsupported);
+            }
+            let mut img_size = sec_512 * 512;
+            let phys_off = checked_iso_offset(img_lba)?;
+            // For EFI FAT images, determine true FAT size from BPB when present
+            if platform_id == 0xEF {
+                let mut bpb = [0u8; 512];
+                if io.read_at(phys_off, &mut bpb).is_ok()
+                    && bpb[510] == 0x55
+                    && bpb[511] == 0xAA
+                    && let Ok((header, _)) = rimfs_fat::types::FatCommonBpb::ref_from_prefix(&bpb)
+                {
+                    let bps = header.bytes_per_sector.get() as u64;
+                    let s16 = header.total_sectors_16.get() as u64;
+                    let s32 = header.total_sectors_32.get() as u64;
+                    let total_secs = if s16 != 0 { s16 } else { s32 };
+                    if bps >= 512 && total_secs > 0 {
+                        img_size = total_secs * bps;
+                    }
+                }
+            }
+            if img_size > MAX_BOOT_IMAGE_BYTES || phys_off.saturating_add(img_size) > total_size {
+                return Err(FsResolverError::Unsupported);
+            }
+            let mut data = vec![0u8; img_size as usize];
+            io.read_at(phys_off, &mut data)?;
+            match platform_id {
+                0x00 if boot_bios.is_none() => boot_bios = Some(data),
+                0xEF if boot_efi.is_none() => boot_efi = Some(data),
+                _ => return Err(FsResolverError::Unsupported),
+            }
+            Ok(())
+        };
+
+        let initial = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[32..64])
+            .map_err(|_| FsResolverError::Invalid("Invalid initial boot entry"))?;
+        read_boot_image(validation.platform_id, initial)?;
+
+        let mut off = 64;
+        while off + 32 <= cat_buf.len() {
+            let ind = cat_buf[off];
+            if ind == 0 {
+                break;
+            }
+            if ind != 0x90 && ind != 0x91 {
+                return Err(FsResolverError::Unsupported);
+            }
+            let section = IsoBootSectionHeader::ref_from_bytes(&cat_buf[off..off + 32])
+                .map_err(|_| FsResolverError::Invalid("Invalid boot section header"))?;
+            let platform_id = section.platform_id;
+            let count = section.entry_count.get() as usize;
+            off += 32;
+            for _ in 0..count {
+                if off + 32 > cat_buf.len() {
+                    return Err(FsResolverError::Invalid("Truncated boot catalog section"));
+                }
+                let entry = IsoCatalogBootEntry::ref_from_bytes(&cat_buf[off..off + 32])
+                    .map_err(|_| FsResolverError::Invalid("Invalid catalog boot entry"))?;
+                read_boot_image(platform_id, entry)?;
+                off += 32;
+            }
+            if ind == 0x91 {
+                break;
+            }
+        }
+    }
+
+    Ok(crate::meta::IsoMeta {
+        volume_id,
+        publisher,
+        application_id,
+        enable_joliet,
+        enable_rock_ridge: true,
+        boot_efi,
+        boot_bios,
+        total_size,
+    })
+}
+
 /// Loads the ISO 9660 / Joliet / Rock Ridge directory tree into a `PathIndex`.
 pub(crate) fn load_index<IO: RimRead + ?Sized>(
     io: &mut IO,

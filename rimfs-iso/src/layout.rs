@@ -295,7 +295,16 @@ impl IsoLayoutPlan {
         let mut next_lba = cur_vd_lba;
 
         if let Some(ref efi_bin) = meta.boot_efi {
-            let fat_img = synthesize_efi_fat_image(efi_bin)?;
+            let is_already_fat_image = efi_bin.len() >= 512
+                && matches!(efi_bin[0], 0xEB | 0xE9)
+                && efi_bin[510] == 0x55
+                && efi_bin[511] == 0xAA
+                && (&efi_bin[54..57] == b"FAT" || &efi_bin[82..87] == b"FAT32");
+            let fat_img = if is_already_fat_image {
+                efi_bin.clone()
+            } else {
+                synthesize_efi_fat_image(efi_bin)?
+            };
             let sectors = fat_img.len().div_ceil(ISO_SECTOR_SIZE) as u32;
             plan.efi_boot_image_lba = Some(next_lba);
             plan.efi_boot_image_sectors = sectors;

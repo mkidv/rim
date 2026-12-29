@@ -817,3 +817,19 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<IsoHandle> for IsoInjector<'a, IO> {
         Ok(())
     }
 }
+
+impl<'a, IO: RimIO + ?Sized> IsoInjector<'a, IO> {
+    /// Streams a full ISO 9660 / Joliet / Rock Ridge / El Torito image from `src` and returns
+    /// the exact logical image size in bytes (`plan.total_sectors * 2048`).
+    pub(crate) fn inject_tree_from_vfs_with_size(
+        &mut self,
+        src: &mut dyn FsVfs,
+        path: &str,
+    ) -> FsInjectorResult<u64> {
+        let (plan, _) = IsoLayoutPlan::build_from_vfs(src, path, self.meta)?;
+        self.write_plan(&plan)?;
+        self.stream_vfs_file_payloads(src, &plan)?;
+        self.io.flush()?;
+        Ok(plan.total_sectors as u64 * ISO_SECTOR_SIZE as u64)
+    }
+}
