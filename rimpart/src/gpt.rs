@@ -283,7 +283,7 @@ impl GptHeader {
     }
 
     pub fn total_sectors(&self) -> u64 {
-        self.backup_lba.get() + 1
+        self.current_lba.get().max(self.backup_lba.get()) + 1
     }
 
     pub fn to_backup(mut self, sector_size: u64) -> Self {

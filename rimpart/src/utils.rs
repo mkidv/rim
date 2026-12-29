@@ -89,7 +89,7 @@ pub fn validate_full_disk(io: &mut dyn RimIO) -> PartResult<()> {
     let (header, _parts) = gpt::read_gpt(io)?;
 
     // Consistency of protective MBR with disk size
-    let total_sectors = header.backup_lba.get() + 1;
+    let total_sectors = header.total_sectors();
     let m = mbr::read_mbr(io)?;
     m.validate_protective(total_sectors)?;
 

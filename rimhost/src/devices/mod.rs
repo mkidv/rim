@@ -234,9 +234,7 @@ impl RimWrite for RawDeviceRimIO {
 
     #[inline]
     fn flush(&mut self) -> RimIOResult {
-        self.io.flush()?;
-        let _ = self.notify_partition_table_changed();
-        Ok(())
+        self.io.flush()
     }
 }
 
