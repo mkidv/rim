@@ -38,3 +38,14 @@ pub use utils::{
 pub use utils::{truncate_image, truncate_image_custom_sector};
 
 pub const DEFAULT_SECTOR_SIZE: u64 = 512;
+
+/// Validates a logical sector size (must be a power of two and at least 512 bytes).
+#[inline]
+pub fn validate_sector_size(sector_size: u64) -> PartResult<()> {
+    if sector_size < DEFAULT_SECTOR_SIZE || !sector_size.is_power_of_two() {
+        return Err(PartError::Other(
+            "invalid sector size: must be a power of two >= 512",
+        ));
+    }
+    Ok(())
+}

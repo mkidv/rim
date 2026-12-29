@@ -573,3 +573,34 @@ fn disk_session_detects_corrupted_gpt_and_valid_legacy_mbr() {
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].fs_identifier, "FAT12");
 }
+
+#[test]
+fn disk_session_preserves_raw_volume_sector_size_and_validates_geometry() {
+    // Raw (unpartitioned) FAT32 volume opened with explicit 4096-byte sector geometry must retain it.
+    let raw_fat = make_fat32_bytes(33 * 1024 * 1024, "RAW4K");
+    let opts = rimdisk::SessionOptions::new(SessionMode::ReadOnly).with_sector_size(4096);
+    let mut session = DiskSession::from_vec_with_options(raw_fat, opts).unwrap();
+    assert!(!session.is_partitioned());
+    assert_eq!(session.sector_size(), 4096);
+
+    // Invalid sector sizes (0, < 512, non-power-of-two) must be rejected instead of panicking.
+    for bad in [0u64, 256, 513, 1000] {
+        assert!(matches!(
+            session.rescan_with_sector_size(bad),
+            Err(DiskError::Partition(_))
+        ));
+        let err = DiskSession::from_vec_with_options(
+            vec![0u8; 4096],
+            rimdisk::SessionOptions::new(SessionMode::ReadOnly).with_sector_size(bad),
+        )
+        .err()
+        .expect("invalid sector size must fail");
+        assert!(matches!(err, DiskError::Partition(_)));
+    }
+    // Existing geometry remains intact after rejected rescan.
+    assert_eq!(session.sector_size(), 4096);
+
+    // Empty image export via rimio::copy_range path must succeed with 0 bytes.
+    let mut empty = DiskSession::from_vec(Vec::new(), SessionMode::ReadOnly, None).unwrap();
+    assert_eq!(empty.export_logical_bytes().unwrap().len(), 0);
+}

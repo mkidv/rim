@@ -37,8 +37,8 @@ use rimio::prelude::{
 #[cfg(feature = "std")]
 use rimio::prelude::{FileRimIO, ReadOnlyFileRimIO};
 use rimpart::mbr::MbrKind;
-use rimpart::scan_disk_with_sector;
 use rimpart::scanner::{DiskInfo, PartitionInfo};
+use rimpart::{DEFAULT_SECTOR_SIZE, scan_disk_with_sector, validate_sector_size};
 
 use crate::error::{DiskError, DiskResult};
 use crate::io::OwnedMemRimIO;
@@ -216,6 +216,7 @@ pub struct DiskSession<'a> {
     backing_size: u64,
     format: ImageFormat,
     logical_len: u64,
+    sector_size: u64,
     scan: Option<DiskInfo>,
     registry: FsRegistry,
     hint: Option<String>,
@@ -390,22 +391,31 @@ impl<'a> DiskSession<'a> {
         label: String,
         options: SessionOptions,
     ) -> DiskResult<Self> {
+        if let Some(sector_size) = options.sector_size {
+            validate_sector_size(sector_size)?;
+        }
         let backing_size = backend.as_read_mut().total_size()?;
-        let (format, logical_len, scan) = {
+        let (format, logical_len, sector_size, scan) = {
             let mut img_io = open_image_read_io(backend.as_read_mut())?;
             let format = img_io.format();
             let logical_len = img_io.total_size().unwrap_or(backing_size);
-            let scan = if let Some(sector_size) = options.sector_size {
-                if logical_len < 512 {
+            let (sector_size, scan) = if let Some(sector_size) = options.sector_size {
+                let scan = if logical_len < 512 {
                     None
                 } else {
                     let info = scan_disk_with_sector(&mut img_io, sector_size)?;
                     (!info.partitions.is_empty()).then_some(info)
-                }
+                };
+                (sector_size, scan)
             } else {
-                auto_scan_disk(&mut img_io)?
+                let scan = auto_scan_disk(&mut img_io)?;
+                let sector_size = scan
+                    .as_ref()
+                    .map(|s| s.sector_size)
+                    .unwrap_or(DEFAULT_SECTOR_SIZE);
+                (sector_size, scan)
             };
-            (format, logical_len, scan)
+            (format, logical_len, sector_size, scan)
         };
 
         Ok(Self {
@@ -417,6 +427,7 @@ impl<'a> DiskSession<'a> {
             backing_size,
             format,
             logical_len,
+            sector_size,
             scan,
             registry: options.registry,
             hint: options.hint,
@@ -445,9 +456,16 @@ impl<'a> DiskSession<'a> {
 
     /// Re-scans the partition table using an explicit logical sector size (e.g. `512`, `2048`, `4096`).
     pub fn rescan_with_sector_size(&mut self, sector_size: u64) -> DiskResult<()> {
+        validate_sector_size(sector_size)?;
+        if self.logical_len < 512 {
+            self.scan = None;
+            self.sector_size = sector_size;
+            return Ok(());
+        }
         let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
         let info = scan_disk_with_sector(&mut img_io, sector_size)?;
         self.scan = (!info.partitions.is_empty()).then_some(info);
+        self.sector_size = sector_size;
         Ok(())
     }
 
@@ -479,10 +497,13 @@ impl<'a> DiskSession<'a> {
     pub fn export_logical_to(&mut self, dst: &mut dyn RimWrite) -> DiskResult<u64> {
         self.ensure_not_poisoned()?;
         let total = self.logical_len;
+        if total == 0 {
+            dst.flush()?;
+            return Ok(0);
+        }
         let chunk_size = (64 * 1024usize).min(usize::try_from(total).unwrap_or(64 * 1024));
         let mut buf = vec![0u8; chunk_size];
         let mut img_io = open_image_read_io(self.backend.as_read_mut())?;
-        let mut offset = 0u64;
 
         if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
             let mut overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
@@ -490,19 +511,9 @@ impl<'a> DiskSession<'a> {
                 total,
                 &mut self.sandbox_pages,
             );
-            while offset < total {
-                let to_copy = (total - offset).min(buf.len() as u64) as usize;
-                overlay.read_at(offset, &mut buf[..to_copy])?;
-                dst.write_at(offset, &buf[..to_copy])?;
-                offset += to_copy as u64;
-            }
+            rimio::copy_range(&mut overlay, dst, 0, 0, total, &mut buf)?;
         } else {
-            while offset < total {
-                let to_copy = (total - offset).min(buf.len() as u64) as usize;
-                img_io.read_at(offset, &mut buf[..to_copy])?;
-                dst.write_at(offset, &buf[..to_copy])?;
-                offset += to_copy as u64;
-            }
+            rimio::copy_range(&mut img_io, dst, 0, 0, total, &mut buf)?;
         }
         dst.flush()?;
         Ok(total)
@@ -583,7 +594,7 @@ impl<'a> DiskSession<'a> {
 
     #[inline]
     pub fn sector_size(&self) -> u64 {
-        self.scan.as_ref().map(|s| s.sector_size).unwrap_or(512)
+        self.sector_size
     }
 
     #[inline]

@@ -152,6 +152,7 @@ pub fn scan_disk_with_sector<IO: RimRead + ?Sized>(
     io: &mut IO,
     sector_size: u64,
 ) -> PartResult<DiskInfo> {
+    crate::validate_sector_size(sector_size)?;
     let mut sec0 = [0u8; 512];
     io.read_at(0, &mut sec0)?;
     let mbr: Mbr = io.read_struct(0)?;
