@@ -28,6 +28,7 @@ pub use error::{DiskError, DiskResult};
 #[cfg(feature = "alloc")]
 pub use session::{
     DEFAULT_SANDBOX_MAX_BYTES, DiskSession, MountedVfsMut, PartitionSummary, SessionMode,
+    SessionOptions,
 };
 #[cfg(feature = "alloc")]
 pub use transfer::copy_between_sessions;

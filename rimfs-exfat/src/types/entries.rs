@@ -38,8 +38,8 @@ impl ExFatEntries {
         }
     }
 
-    pub fn size(&self) -> usize {
-        self.stream.data_length.get() as usize
+    pub fn size(&self) -> u64 {
+        self.stream.data_length.get()
     }
 
     pub fn attr(&self) -> FileAttributes {

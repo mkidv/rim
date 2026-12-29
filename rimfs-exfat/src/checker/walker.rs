@@ -108,13 +108,13 @@ impl<'a, IO: RimRead + ?Sized> ExFatWalker<'a, IO> {
                     }
 
                     if child.size() > 0 {
-                        self.mark_reachable(child.first_cluster(), child.size() as u64)?;
+                        self.mark_reachable(child.first_cluster(), child.size())?;
                     }
                     stack.push((first, depth + 1));
                 } else {
                     // File
                     if child.size() > 0 {
-                        self.mark_reachable(child.first_cluster(), child.size() as u64)?;
+                        self.mark_reachable(child.first_cluster(), child.size())?;
                     }
                     stats.files_found += 1;
                 }

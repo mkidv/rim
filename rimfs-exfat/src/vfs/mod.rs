@@ -171,11 +171,7 @@ impl<IO: RimRead> ExFatVfs<IO> {
             return Ok((true, self.meta.root_unit(), 0));
         }
         let entry = walk_path(self, path)?.ok_or(FsVfsError::NotFound)?;
-        Ok((
-            entry.is_dir(),
-            entry.first_cluster(),
-            entry.stream.data_length.get(),
-        ))
+        Ok((entry.is_dir(), entry.first_cluster(), entry.size()))
     }
 
     pub(crate) fn read_dir_entries_raw(&mut self, path: &str) -> FsVfsResult<Vec<ExFatEntries>> {
@@ -295,7 +291,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
         if entry.is_dir() {
             Ok(VfsStat::new_dir(attr))
         } else {
-            Ok(VfsStat::new_file(entry.size() as u64, attr))
+            Ok(VfsStat::new_file(entry.size(), attr))
         }
     }
 
@@ -314,7 +310,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
             let stat = if entry.is_dir() {
                 VfsStat::new_dir(attr)
             } else {
-                VfsStat::new_file(entry.size() as u64, attr)
+                VfsStat::new_file(entry.size(), attr)
             };
             out.push(VfsDirEntry { name, stat });
         }
@@ -327,7 +323,7 @@ impl<IO: RimRead> FsVfs for ExFatVfs<IO> {
         if entry.is_dir() {
             return Err(FsVfsError::IsADirectory);
         }
-        let size = entry.stream.data_length.get();
+        let size = entry.size();
         if size == 0 {
             return Ok(Box::new(rimio::SliceRimIO::new(&[])));
         }

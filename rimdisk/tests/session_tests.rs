@@ -473,6 +473,64 @@ fn dropping_mounted_vfs_mut_with_dirty_active_batch_poisons_session() {
         session.open_vfs_read(None),
         Err(DiskError::Poisoned)
     ));
+    assert!(matches!(
+        session.into_container_bytes(),
+        Err(DiskError::Poisoned)
+    ));
+
+    // Same fail-closed guarantee through with_vfs_mut(): returning Ok with an active dirty batch
+    // must propagate DiskError::Poisoned instead of returning Ok.
+    let bytes2 = make_fat32_bytes(33 * 1024 * 1024, "BATCHCL");
+    let mut session2 = DiskSession::from_vec(bytes2, SessionMode::ReadWrite, None).unwrap();
+    let res = session2.with_vfs_mut(None, |vfs| {
+        vfs.begin_batch()?;
+        let mut r = rimio::SliceRimIO::new(b"uncommitted");
+        vfs.write_file(
+            "/abandoned.txt",
+            &mut r,
+            11,
+            &FileAttributes::new_file(),
+            false,
+        )?;
+        Ok(())
+    });
+    assert!(matches!(res, Err(DiskError::Poisoned)));
+    assert!(session2.is_poisoned());
+}
+
+#[test]
+fn disk_session_with_explicit_4kn_sector_size_disambiguates_legacy_mbr() {
+    let sector_size = 4096u64;
+    let part_start_lba = 256u32; // 1 MiB at 4Kn (would be 128 KiB if misread as 512 B)
+    let part_sectors = 360u32; // 1.44 MiB
+    let total_sectors = (part_start_lba + part_sectors + 16) as usize;
+    let mut disk = vec![0u8; total_sectors * sector_size as usize];
+    {
+        let mut io = MemRimIO::new(&mut disk);
+        let mut table = rimpart::mbr::Mbr::new_empty();
+        table.entries[0] =
+            rimpart::mbr::MbrEntry::new(0x80, [0; 3], 0x01, [0; 3], part_start_lba, part_sectors);
+        rimpart::mbr::write_mbr(&mut io, &table).unwrap();
+
+        let part_offset = part_start_lba as u64 * sector_size;
+        let part_len = part_sectors as u64 * sector_size;
+        let meta = FatMeta::new_fat12(part_len, Some("MBR4K")).unwrap();
+        let mut bounded = rimio::BoundedRimIO::new(&mut io, part_offset, part_len);
+        FatFormatter::new(&mut bounded, &meta)
+            .format(false)
+            .unwrap();
+    }
+
+    let opts = rimdisk::SessionOptions::new(SessionMode::ReadOnly).with_sector_size(4096);
+    let mut session = DiskSession::from_vec_with_options(disk, opts).unwrap();
+    assert_eq!(session.sector_size(), 4096);
+    assert_eq!(
+        session.resolve_partition_bounds(Some(1)).unwrap().0,
+        256 * 4096
+    );
+    let summary = session.summarize_partitions().unwrap();
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].fs_identifier, "FAT12");
 }
 
 #[test]

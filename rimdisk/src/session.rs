@@ -57,6 +57,51 @@ pub enum SessionMode {
     Sandbox,
 }
 
+/// Configuration options for opening a [`DiskSession`].
+///
+/// Allows specifying an explicit logical sector size (e.g. from UEFI `BlockIO` media geometry
+/// to disambiguate 4Kn Legacy MBR disks), a format hint, a custom sandbox memory cap, and a
+/// custom [`FsRegistry`].
+pub struct SessionOptions {
+    pub mode: SessionMode,
+    pub hint: Option<String>,
+    pub sector_size: Option<u64>,
+    pub sandbox_max_bytes: Option<u64>,
+    pub registry: FsRegistry,
+}
+
+impl SessionOptions {
+    pub fn new(mode: SessionMode) -> Self {
+        Self {
+            mode,
+            hint: None,
+            sector_size: None,
+            sandbox_max_bytes: Some(DEFAULT_SANDBOX_MAX_BYTES),
+            registry: rimfs::default_registry(),
+        }
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub fn with_sector_size(mut self, sector_size: u64) -> Self {
+        self.sector_size = Some(sector_size);
+        self
+    }
+
+    pub fn with_sandbox_limit(mut self, max_bytes: Option<u64>) -> Self {
+        self.sandbox_max_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_registry(mut self, registry: FsRegistry) -> Self {
+        self.registry = registry;
+        self
+    }
+}
+
 /// Summary of a detected partition (or raw unpartitioned volume).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionSummary {
@@ -182,9 +227,12 @@ pub struct DiskSession<'a> {
 impl<'a> DiskSession<'a> {
     /// Creates a session directly from an owned in-memory `Vec<u8>` buffer (`ReadOnly`, `ReadWrite`, or `Sandbox`).
     ///
-    /// Use [`DiskSession::into_vec`] or [`DiskSession::export_logical_bytes`] to retrieve the modified image.
+    /// Use [`DiskSession::into_container_bytes`], [`DiskSession::export_logical_bytes`], or
+    /// [`DiskSession::export_logical_to`] to retrieve the modified image.
     pub fn from_vec(bytes: Vec<u8>, mode: SessionMode, hint: Option<String>) -> DiskResult<Self> {
-        Self::from_vec_with_registry(bytes, mode, hint, rimfs::default_registry())
+        let mut opts = SessionOptions::new(mode);
+        opts.hint = hint;
+        Self::from_vec_with_options(bytes, opts)
     }
 
     /// Creates an in-memory `Vec<u8>` session with a custom [`FsRegistry`].
@@ -194,14 +242,19 @@ impl<'a> DiskSession<'a> {
         hint: Option<String>,
         registry: FsRegistry,
     ) -> DiskResult<Self> {
+        let mut opts = SessionOptions::new(mode).with_registry(registry);
+        opts.hint = hint;
+        Self::from_vec_with_options(bytes, opts)
+    }
+
+    /// Creates an in-memory `Vec<u8>` session with explicit [`SessionOptions`] (including optional sector size).
+    pub fn from_vec_with_options(bytes: Vec<u8>, options: SessionOptions) -> DiskResult<Self> {
         Self::init(
             SessionBackend::Memory(OwnedMemRimIO::new(bytes)),
             #[cfg(feature = "std")]
             None,
             "<memory>".to_string(),
-            mode,
-            hint,
-            registry,
+            options,
         )
     }
 
@@ -212,7 +265,9 @@ impl<'a> DiskSession<'a> {
         mode: SessionMode,
         hint: Option<String>,
     ) -> DiskResult<Self> {
-        Self::from_read_with_registry(io, mode, hint, rimfs::default_registry())
+        let mut opts = SessionOptions::new(mode);
+        opts.hint = hint;
+        Self::from_read_with_options(io, opts)
     }
 
     /// Creates a session from any read-only [`RimRead`] backend with a custom [`FsRegistry`].
@@ -222,7 +277,17 @@ impl<'a> DiskSession<'a> {
         hint: Option<String>,
         registry: FsRegistry,
     ) -> DiskResult<Self> {
-        if mode == SessionMode::ReadWrite {
+        let mut opts = SessionOptions::new(mode).with_registry(registry);
+        opts.hint = hint;
+        Self::from_read_with_options(io, opts)
+    }
+
+    /// Creates a session from any read-only [`RimRead`] backend with explicit [`SessionOptions`].
+    pub fn from_read_with_options(
+        io: Box<dyn RimRead + 'a>,
+        options: SessionOptions,
+    ) -> DiskResult<Self> {
+        if options.mode == SessionMode::ReadWrite {
             return Err(DiskError::ReadOnly);
         }
         Self::init(
@@ -230,9 +295,7 @@ impl<'a> DiskSession<'a> {
             #[cfg(feature = "std")]
             None,
             "<memory>".to_string(),
-            mode,
-            hint,
-            registry,
+            options,
         )
     }
 
@@ -242,7 +305,9 @@ impl<'a> DiskSession<'a> {
         mode: SessionMode,
         hint: Option<String>,
     ) -> DiskResult<Self> {
-        Self::from_io_with_registry(io, mode, hint, rimfs::default_registry())
+        let mut opts = SessionOptions::new(mode);
+        opts.hint = hint;
+        Self::from_io_with_options(io, opts)
     }
 
     /// Creates a session from any read-write [`RimIO`] backend with a custom [`FsRegistry`].
@@ -252,14 +317,22 @@ impl<'a> DiskSession<'a> {
         hint: Option<String>,
         registry: FsRegistry,
     ) -> DiskResult<Self> {
+        let mut opts = SessionOptions::new(mode).with_registry(registry);
+        opts.hint = hint;
+        Self::from_io_with_options(io, opts)
+    }
+
+    /// Creates a session from any read-write [`RimIO`] backend with explicit [`SessionOptions`].
+    pub fn from_io_with_options(
+        io: Box<dyn RimIO + 'a>,
+        options: SessionOptions,
+    ) -> DiskResult<Self> {
         Self::init(
             SessionBackend::ReadWrite(io),
             #[cfg(feature = "std")]
             None,
             "<memory>".to_string(),
-            mode,
-            hint,
-            registry,
+            options,
         )
     }
 
@@ -267,7 +340,7 @@ impl<'a> DiskSession<'a> {
     /// and scans its partition table (512-byte and 4096-byte sectors).
     #[cfg(feature = "std")]
     pub fn open(path: impl AsRef<Path>, mode: SessionMode) -> DiskResult<Self> {
-        Self::open_with_registry(path, mode, rimfs::default_registry())
+        Self::open_with_options(path, SessionOptions::new(mode))
     }
 
     /// Opens a host image file with a custom [`FsRegistry`].
@@ -277,14 +350,25 @@ impl<'a> DiskSession<'a> {
         mode: SessionMode,
         registry: FsRegistry,
     ) -> DiskResult<Self> {
+        Self::open_with_options(path, SessionOptions::new(mode).with_registry(registry))
+    }
+
+    /// Opens a host image file with explicit [`SessionOptions`] (including optional sector size).
+    #[cfg(feature = "std")]
+    pub fn open_with_options(
+        path: impl AsRef<Path>,
+        mut options: SessionOptions,
+    ) -> DiskResult<Self> {
         let path = path.as_ref().to_path_buf();
-        let hint = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
+        if options.hint.is_none() {
+            options.hint = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+        }
         let label = path.display().to_string();
 
-        let backend = match mode {
+        let backend = match options.mode {
             SessionMode::ReadOnly | SessionMode::Sandbox => {
                 let file = File::open(&path)?;
                 let ro = ReadOnlyFileRimIO::from_file(file)?;
@@ -297,23 +381,30 @@ impl<'a> DiskSession<'a> {
             }
         };
 
-        Self::init(backend, Some(path), label, mode, hint, registry)
+        Self::init(backend, Some(path), label, options)
     }
 
     fn init(
         mut backend: SessionBackend<'a>,
         #[cfg(feature = "std")] path: Option<PathBuf>,
         label: String,
-        mode: SessionMode,
-        hint: Option<String>,
-        registry: FsRegistry,
+        options: SessionOptions,
     ) -> DiskResult<Self> {
         let backing_size = backend.as_read_mut().total_size()?;
         let (format, logical_len, scan) = {
             let mut img_io = open_image_read_io(backend.as_read_mut())?;
             let format = img_io.format();
             let logical_len = img_io.total_size().unwrap_or(backing_size);
-            let scan = auto_scan_disk(&mut img_io)?;
+            let scan = if let Some(sector_size) = options.sector_size {
+                if logical_len < 512 {
+                    None
+                } else {
+                    let info = scan_disk_with_sector(&mut img_io, sector_size)?;
+                    (!info.partitions.is_empty()).then_some(info)
+                }
+            } else {
+                auto_scan_disk(&mut img_io)?
+            };
             (format, logical_len, scan)
         };
 
@@ -322,15 +413,15 @@ impl<'a> DiskSession<'a> {
             #[cfg(feature = "std")]
             path,
             label,
-            mode,
+            mode: options.mode,
             backing_size,
             format,
             logical_len,
             scan,
-            registry,
-            hint,
+            registry: options.registry,
+            hint: options.hint,
             sandbox_pages: BTreeMap::new(),
-            sandbox_max_bytes: Some(DEFAULT_SANDBOX_MAX_BYTES),
+            sandbox_max_bytes: options.sandbox_max_bytes,
             poisoned: false,
         })
     }
@@ -363,10 +454,11 @@ impl<'a> DiskSession<'a> {
     /// Consumes a session created with [`DiskSession::from_vec`] and returns the original container
     /// `Vec<u8>` buffer.
     ///
-    /// Returns an error if the session has unmaterialized `Sandbox` modifications — use
+    /// Rejects poisoned sessions and `Sandbox` sessions with unmaterialized dirty pages — use
     /// [`DiskSession::export_logical_bytes`] or [`DiskSession::export_logical_to`] to export
     /// the modified logical image, or [`DiskSession::discard_sandbox`] first.
     pub fn into_container_bytes(self) -> DiskResult<Vec<u8>> {
+        self.ensure_not_poisoned()?;
         if self.mode == SessionMode::Sandbox && !self.sandbox_pages.is_empty() {
             return Err(DiskError::Unsupported(
                 "Sandbox session has dirty overlay pages; use export_logical_bytes()/export_logical_to() or discard_sandbox() first",
@@ -399,14 +491,14 @@ impl<'a> DiskSession<'a> {
                 &mut self.sandbox_pages,
             );
             while offset < total {
-                let to_copy = ((total - offset) as usize).min(buf.len());
+                let to_copy = (total - offset).min(buf.len() as u64) as usize;
                 overlay.read_at(offset, &mut buf[..to_copy])?;
                 dst.write_at(offset, &buf[..to_copy])?;
                 offset += to_copy as u64;
             }
         } else {
             while offset < total {
-                let to_copy = ((total - offset) as usize).min(buf.len());
+                let to_copy = (total - offset).min(buf.len() as u64) as usize;
                 img_io.read_at(offset, &mut buf[..to_copy])?;
                 dst.write_at(offset, &buf[..to_copy])?;
                 offset += to_copy as u64;
@@ -747,8 +839,14 @@ impl<'a> DiskSession<'a> {
     where
         F: FnOnce(&mut dyn FsVfsMut) -> DiskResult<T>,
     {
-        let mut vfs = self.open_vfs_mut(partition)?;
-        f(&mut *vfs)
+        let res = {
+            let mut vfs = self.open_vfs_mut(partition)?;
+            f(&mut *vfs)
+        };
+        if res.is_ok() && self.poisoned {
+            return Err(DiskError::Poisoned);
+        }
+        res
     }
 
     /// Runs a strictly read-only integrity check via [`FsRegistry::check`].
