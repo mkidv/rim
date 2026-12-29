@@ -604,3 +604,132 @@ fn disk_session_preserves_raw_volume_sector_size_and_validates_geometry() {
     let mut empty = DiskSession::from_vec(Vec::new(), SessionMode::ReadOnly, None).unwrap();
     assert_eq!(empty.export_logical_bytes().unwrap().len(), 0);
 }
+
+#[test]
+fn streaming_export_and_bounded_read_beyond_4gib_without_huge_allocation() {
+    use rimio::prelude::{
+        BorrowedOverlayRimIO, BoundedRimRead, DEFAULT_SPARSE_PAGE_SIZE, RimIOError, RimIOResult,
+        RimRead, RimWrite,
+    };
+    use std::collections::BTreeMap;
+
+    const FOUR_GIB: u64 = 1u64 << 32;
+    // Total = 4 GiB + 128 KiB so that after two 64 KiB chunks, `total - offset == 4 GiB` exactly
+    // (the exact boundary that would truncate to 0 on 32-bit targets if cast to usize first).
+    const TOTAL_LEN: u64 = FOUR_GIB + 128 * 1024;
+    const SENTINEL_OFFSET: u64 = FOUR_GIB + 4096;
+    const SENTINEL_BYTES: &[u8] = b"BEYOND4G";
+
+    /// Zero-allocation synthetic `RimRead` backing a >4 GiB virtual disk.
+    struct SyntheticHugeRead {
+        len: u64,
+    }
+
+    impl RimRead for SyntheticHugeRead {
+        fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> RimIOResult {
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or(RimIOError::OutOfBounds)?;
+            if end > self.len {
+                return Err(RimIOError::OutOfBounds);
+            }
+            buf.fill(0);
+            // Stamp a deterministic sentinel just past the 4 GiB boundary.
+            let s_start = SENTINEL_OFFSET;
+            let s_end = s_start + SENTINEL_BYTES.len() as u64;
+            let ov_start = offset.max(s_start);
+            let ov_end = end.min(s_end);
+            if ov_start < ov_end {
+                let dst_i = (ov_start - offset) as usize;
+                let src_i = (ov_start - s_start) as usize;
+                let n = (ov_end - ov_start) as usize;
+                buf[dst_i..dst_i + n].copy_from_slice(&SENTINEL_BYTES[src_i..src_i + n]);
+            }
+            Ok(())
+        }
+
+        fn total_size(&mut self) -> RimIOResult<u64> {
+            Ok(self.len)
+        }
+    }
+
+    /// Zero-allocation streaming sink that verifies strict contiguity and captures bytes at `SENTINEL_OFFSET`.
+    struct VerifyingSink {
+        expected_offset: u64,
+        captured: [u8; 8],
+        captured_mask: u8,
+        flushed: bool,
+    }
+
+    impl VerifyingSink {
+        fn new() -> Self {
+            Self {
+                expected_offset: 0,
+                captured: [0u8; 8],
+                captured_mask: 0,
+                flushed: false,
+            }
+        }
+    }
+
+    impl RimWrite for VerifyingSink {
+        fn write_at(&mut self, offset: u64, buf: &[u8]) -> RimIOResult {
+            assert_eq!(offset, self.expected_offset, "non-contiguous stream write");
+            let end = offset + buf.len() as u64;
+            let s_start = SENTINEL_OFFSET;
+            let s_end = s_start + SENTINEL_BYTES.len() as u64;
+            let ov_start = offset.max(s_start);
+            let ov_end = end.min(s_end);
+            if ov_start < ov_end {
+                let src_i = (ov_start - offset) as usize;
+                let dst_i = (ov_start - s_start) as usize;
+                let n = (ov_end - ov_start) as usize;
+                self.captured[dst_i..dst_i + n].copy_from_slice(&buf[src_i..src_i + n]);
+                for bit in dst_i..dst_i + n {
+                    self.captured_mask |= 1u8 << bit;
+                }
+            }
+            self.expected_offset = end;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> RimIOResult {
+            self.flushed = true;
+            Ok(())
+        }
+    }
+
+    // 1. Stream the full >4 GiB virtual disk through DiskSession::export_logical_to().
+    let mut session = DiskSession::from_read(
+        Box::new(SyntheticHugeRead { len: TOTAL_LEN }),
+        SessionMode::ReadOnly,
+        None,
+    )
+    .unwrap();
+    assert_eq!(session.logical_len(), TOTAL_LEN);
+
+    let mut sink = VerifyingSink::new();
+    let written = session.export_logical_to(&mut sink).unwrap();
+    assert_eq!(written, TOTAL_LEN);
+    assert_eq!(sink.expected_offset, TOTAL_LEN);
+    assert!(sink.flushed);
+    assert_eq!(sink.captured_mask, 0xFF);
+    assert_eq!(&sink.captured, SENTINEL_BYTES);
+
+    // 2. Verify BoundedRimRead + BorrowedOverlayRimIO + rimio::copy_range across the 4 GiB boundary.
+    let mut base = SyntheticHugeRead { len: TOTAL_LEN };
+    let mut pages: BTreeMap<u64, Box<[u8]>> = BTreeMap::new();
+    let mut overlay = BorrowedOverlayRimIO::<_, DEFAULT_SPARSE_PAGE_SIZE>::new_borrowed(
+        &mut base, TOTAL_LEN, &mut pages,
+    );
+    overlay.write_at(SENTINEL_OFFSET, b"PATCH4G!").unwrap();
+
+    let window_start = FOUR_GIB - 4096;
+    let window_len = 16 * 1024u64;
+    let mut bounded = BoundedRimRead::new(&mut overlay, window_start, window_len);
+    let mut window_out = vec![0u8; window_len as usize];
+    let mut dst = MemRimIO::new(&mut window_out);
+    let mut scratch = [0u8; 4096];
+    rimio::copy_range(&mut bounded, &mut dst, 0, 0, window_len, &mut scratch).unwrap();
+    assert_eq!(&window_out[8192..8200], b"PATCH4G!");
+}
