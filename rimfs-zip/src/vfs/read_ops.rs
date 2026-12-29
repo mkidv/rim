@@ -10,6 +10,7 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 use alloc::{
+    boxed::Box,
     string::{String, ToString},
     vec,
     vec::Vec,
@@ -197,7 +198,7 @@ pub(crate) fn load_index<IO: RimRead + ?Sized>(
 }
 
 /// Resolves the actual data byte offset and length by inspecting the Local File Header.
-fn get_data_location<IO: RimRead + ?Sized>(
+pub(crate) fn get_data_location<IO: RimRead + ?Sized>(
     io: &mut IO,
     entry: &ZipEntry,
 ) -> FsResolverResult<(u64, u64)> {

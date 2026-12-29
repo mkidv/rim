@@ -33,6 +33,7 @@ pub struct ZipInjector<'a, IO: RimIO + ?Sized> {
     entries: Vec<ZipEntry>,
     path_stack: Vec<String>,
     cleaned_tail_start: Option<u64>,
+    archive_end: u64,
 }
 
 impl<'a, IO: RimIO + ?Sized> ZipInjector<'a, IO> {
@@ -44,7 +45,75 @@ impl<'a, IO: RimIO + ?Sized> ZipInjector<'a, IO> {
             entries: Vec::new(),
             path_stack: Vec::new(),
             cleaned_tail_start: None,
+            archive_end: 0,
         })
+    }
+
+    /// Returns the logical end offset (in bytes) of the archive after `flush()`.
+    #[inline]
+    pub(crate) fn archive_end(&self) -> u64 {
+        self.archive_end
+    }
+
+    /// Copies an existing ZIP entry into the destination archive without decompressing or recompressing
+    /// its payload, streaming raw compressed bytes directly via `rimio::copy_range`.
+    pub(crate) fn copy_raw_entry(
+        &mut self,
+        name: &str,
+        entry: &ZipEntry,
+        src: &mut dyn RimRead,
+        src_data_offset: u64,
+    ) -> FsInjectorResult {
+        let mut out_name = normalize_fs_path(name).to_string();
+        if entry.is_directory() && !out_name.ends_with('/') {
+            out_name.push('/');
+        }
+
+        let mut extra = Vec::new();
+        if let Some(dt) = entry.timestamp {
+            extra.extend_from_slice(&encode_extended_timestamp_extra(dt, true));
+        }
+        if let (Some(uid), Some(gid)) = (entry.uid, entry.gid) {
+            extra.extend_from_slice(&encode_unix_uid_gid_extra(uid, gid));
+        }
+
+        let lfh_offset = self.write_local_header(
+            &out_name,
+            entry.compression_method,
+            entry.mtime_dos,
+            entry.mdate_dos,
+            entry.crc32,
+            entry.compressed_size,
+            entry.uncompressed_size,
+            &extra,
+        )?;
+
+        if entry.compressed_size > 0 {
+            let chunk_len =
+                (64 * 1024usize).min(usize::try_from(entry.compressed_size).unwrap_or(64 * 1024));
+            let mut scratch = alloc::vec![0u8; chunk_len];
+            let mut remaining = entry.compressed_size;
+            let mut src_off = src_data_offset;
+            while remaining > 0 {
+                let to_copy = remaining.min(scratch.len() as u64) as usize;
+                src.read_at(src_off, &mut scratch[..to_copy])?;
+                self.io.write_at(self.current_offset, &scratch[..to_copy])?;
+                self.current_offset = self
+                    .current_offset
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                src_off = src_off
+                    .checked_add(to_copy as u64)
+                    .ok_or(rimio::RimIOError::OutOfBounds)?;
+                remaining -= to_copy as u64;
+            }
+        }
+
+        let mut cloned = entry.clone();
+        cloned.name = out_name;
+        cloned.local_header_offset = lfh_offset;
+        self.entries.push(cloned);
+        Ok(())
     }
 
     fn entry_path(&self, name: &str) -> String {
@@ -655,6 +724,7 @@ impl<'a, IO: RimIO + ?Sized> FsTreeInjector<ZipHandle> for ZipInjector<'a, IO> {
         let archive_end = eocd_offset
             .checked_add(END_OF_CENTRAL_DIR_FIXED_SIZE as u64)
             .ok_or(rimio::RimIOError::OutOfBounds)?;
+        self.archive_end = archive_end;
         let storage_end = self.io.total_size()?;
         let clean_start = archive_end;
         let clean_end = self
