@@ -4,6 +4,8 @@
 
 mod mut_ops;
 pub(crate) mod read_ops;
+#[cfg(test)]
+mod tests;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
 use alloc::{boxed::Box, collections::BTreeSet, string::String, vec::Vec};

@@ -413,4 +413,16 @@ mod tests {
         assert!(matches!(info.mbr_kind, MbrKind::Empty));
         assert!(info.partitions.is_empty());
     }
+
+    #[test]
+    fn scan_rejects_invalid_sector_sizes() {
+        let mut buf = alloc::vec![0u8; 4096];
+        let mut io = rimio::prelude::MemRimIO::new(&mut buf);
+        for bad in [0u64, 1, 256, 513, 1000] {
+            assert!(
+                scan_disk_with_sector(&mut io, bad).is_err(),
+                "sector_size={bad} must be rejected"
+            );
+        }
+    }
 }

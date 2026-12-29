@@ -25,7 +25,7 @@ fn archive_header(kind: u8, size: u64) -> [u8; 512] {
 }
 
 #[test]
-fn checker_and_resolver_reject_incomplete_archives() {
+fn checker_and_vfs_reject_incomplete_archives() {
     let meta = TarMeta::default();
     let mut bad_trailer = alloc::vec![0u8; 1024];
     bad_trailer[512] = 1;
@@ -49,7 +49,7 @@ fn checker_and_resolver_reject_incomplete_archives() {
 }
 
 #[test]
-fn checker_and_resolver_share_gnu_long_link_handling() {
+fn checker_and_vfs_share_gnu_long_link_handling() {
     let meta = TarMeta::default();
     let mut bytes = [0; 4096];
     let mut io = MemRimIO::new(&mut bytes);
@@ -74,7 +74,7 @@ fn checker_and_resolver_share_gnu_long_link_handling() {
 
 // Direct creation on zeroed storage and read-only I/O are distinct from conformance.
 #[test]
-fn test_tar_create_without_formatter_and_read_only_resolver() {
+fn test_tar_create_without_formatter_and_read_only_vfs() {
     let meta = TarMeta::default();
     let mut disk_buf = [0u8; 10240];
     let mut io = MemRimIO::new(&mut disk_buf);

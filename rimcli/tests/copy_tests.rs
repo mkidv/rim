@@ -570,15 +570,14 @@ fn test_unsupported_symlink_policies() {
     }
 }
 
-#[test]
-fn test_case_sensitive_destination_accepts_case_variants() {
+fn build_case_collision_ext_source(label: &str) -> Vec<u8> {
     let mut tree = FsNode::new_container(vec![
         FsNode::new_file("Readme.TXT", b"Version 1".to_vec()),
         FsNode::new_file("README.txt", b"Version 2".to_vec()),
     ]);
 
     let mut src_bytes = vec![0u8; fs_image_size(FsKind::Ext)];
-    let src_meta = ext::ExtMeta::new(src_bytes.len() as u64, Some("CASE_SRC")).unwrap();
+    let src_meta = ext::ExtMeta::new(src_bytes.len() as u64, Some(label)).unwrap();
     let mut src_io = MemRimIO::new(&mut src_bytes);
     ext::ExtFormatter::new(&mut src_io, &src_meta)
         .format(false)
@@ -587,8 +586,13 @@ fn test_case_sensitive_destination_accepts_case_variants() {
         .unwrap()
         .inject_tree(&mut tree)
         .unwrap();
+    src_bytes
+}
 
-    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
+#[test]
+fn test_case_sensitive_destination_accepts_case_variants() {
+    let src_bytes = build_case_collision_ext_source("CASE_SRC");
+    let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
     let mut dst_bytes = build_empty_fs(FsKind::Ext);
     let mut dst_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut dst_bytes)).unwrap();
 
@@ -617,25 +621,11 @@ fn test_case_sensitive_destination_accepts_case_variants() {
 
 #[test]
 fn test_case_insensitive_destination_fat32_semantics() {
-    let mut tree = FsNode::new_container(vec![
-        FsNode::new_file("Readme.TXT", b"Version 1".to_vec()),
-        FsNode::new_file("README.txt", b"Version 2".to_vec()),
-    ]);
-
-    let mut src_bytes = vec![0u8; fs_image_size(FsKind::Ext)];
-    let src_meta = ext::ExtMeta::new(src_bytes.len() as u64, Some("CASE_FAT")).unwrap();
-    let mut src_io = MemRimIO::new(&mut src_bytes);
-    ext::ExtFormatter::new(&mut src_io, &src_meta)
-        .format(false)
-        .unwrap();
-    ext::ExtInjector::new(&mut src_io, &src_meta)
-        .unwrap()
-        .inject_tree(&mut tree)
-        .unwrap();
+    let src_bytes = build_case_collision_ext_source("CASE_FAT");
 
     // 1. Error policy: must detect collision and reject with CopyError::CaseCollision
     {
-        let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
         let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
@@ -656,7 +646,7 @@ fn test_case_insensitive_destination_fat32_semantics() {
 
     // 2. Skip policy: must detect collision, emit warning, skip colliding entry, and preserve first file intact
     {
-        let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
+        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
         let mut fat_bytes = build_empty_fs(FsKind::Fat);
         let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
 
@@ -682,23 +672,8 @@ fn test_case_insensitive_destination_fat32_semantics() {
 
 #[test]
 fn test_case_insensitive_destination_exfat_semantics() {
-    let mut tree = FsNode::new_container(vec![
-        FsNode::new_file("Readme.TXT", b"Version 1".to_vec()),
-        FsNode::new_file("README.txt", b"Version 2".to_vec()),
-    ]);
-
-    let mut src_bytes = vec![0u8; fs_image_size(FsKind::Ext)];
-    let src_meta = ext::ExtMeta::new(src_bytes.len() as u64, Some("CASE_XF")).unwrap();
-    let mut src_io = MemRimIO::new(&mut src_bytes);
-    ext::ExtFormatter::new(&mut src_io, &src_meta)
-        .format(false)
-        .unwrap();
-    ext::ExtInjector::new(&mut src_io, &src_meta)
-        .unwrap()
-        .inject_tree(&mut tree)
-        .unwrap();
-
-    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
+    let src_bytes = build_case_collision_ext_source("CASE_XF");
+    let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
     let mut exfat_bytes = build_empty_fs(FsKind::ExFat);
     let mut exfat_vfs = exfat::ExFatVfs::open_mut(MemRimIO::new(&mut exfat_bytes)).unwrap();
 
@@ -719,23 +694,8 @@ fn test_case_insensitive_destination_exfat_semantics() {
 
 #[test]
 fn test_case_insensitive_destination_ntfs_semantics() {
-    let mut tree = FsNode::new_container(vec![
-        FsNode::new_file("Readme.TXT", b"Version 1".to_vec()),
-        FsNode::new_file("README.txt", b"Version 2".to_vec()),
-    ]);
-
-    let mut src_bytes = vec![0u8; fs_image_size(FsKind::Ext)];
-    let src_meta = ext::ExtMeta::new(src_bytes.len() as u64, Some("CASE_NT")).unwrap();
-    let mut src_io = MemRimIO::new(&mut src_bytes);
-    ext::ExtFormatter::new(&mut src_io, &src_meta)
-        .format(false)
-        .unwrap();
-    ext::ExtInjector::new(&mut src_io, &src_meta)
-        .unwrap()
-        .inject_tree(&mut tree)
-        .unwrap();
-
-    let mut ext_vfs = ext::ExtVfs::new(&mut src_io, src_meta.clone());
+    let src_bytes = build_case_collision_ext_source("CASE_NT");
+    let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&src_bytes)).unwrap();
     let mut ntfs_bytes = build_empty_fs(FsKind::Ntfs);
     let mut ntfs_vfs = ntfs::NtfsVfs::open_mut(MemRimIO::new(&mut ntfs_bytes)).unwrap();
 
@@ -1729,74 +1689,5 @@ fn test_copy_vfs_preserves_symlinks_between_ext4_volumes() {
         assert_eq!(report.files_copied, 1);
         assert_eq!(report.symlinks_created, 1);
         assert_eq!(dst_vfs.read_link("/link.lnk").unwrap(), "real.txt");
-    }
-}
-
-#[test]
-fn test_case_collision_readme_txt_matrix() {
-    // Populate an EXT4 filesystem with both "Readme.TXT" and "README.txt"
-    let mut ext_bytes = build_empty_fs(FsKind::Ext);
-    {
-        let mut ext_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut ext_bytes)).unwrap();
-        let mut tree = FsNode::new_container(vec![
-            FsNode::new_file_from_source(
-                "Readme.TXT",
-                Box::new(VecRimIO::new(b"First file".to_vec())),
-                FileAttributes::new_file(),
-            ),
-            FsNode::new_file_from_source(
-                "README.txt",
-                Box::new(VecRimIO::new(b"Colliding file".to_vec())),
-                FileAttributes::new_file(),
-            ),
-        ]);
-        ext_vfs.import_node(&mut tree, "/").unwrap();
-    }
-
-    // 1. FAT32: Case-insensitive destination errors on collision
-    {
-        let mut fat_bytes = build_empty_fs(FsKind::Fat);
-        let mut fat_vfs = fat::FatVfs::open_mut(MemRimIO::new(&mut fat_bytes)).unwrap();
-        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
-
-        let options = CopyOptions {
-            overwrite_policy: OverwritePolicy::Error,
-            detect_case_collisions: true,
-            ..Default::default()
-        };
-
-        let err = copy_vfs(&mut ext_vfs, &mut fat_vfs, "/*", "/", &options, None).unwrap_err();
-        match err {
-            CopyError::CaseCollision {
-                entry, existing, ..
-            } => {
-                assert_eq!(entry.to_lowercase(), existing.to_lowercase());
-            }
-            other => panic!("Expected CaseCollision error, got: {:?}", other),
-        }
-    }
-
-    // 2. EXT4: Case-sensitive destination allows both files to co-exist
-    {
-        let mut ext_dst_bytes = build_empty_fs(FsKind::Ext);
-        let mut ext_dst_vfs = ext::ExtVfs::open_mut(MemRimIO::new(&mut ext_dst_bytes)).unwrap();
-        let mut ext_vfs = ext::ExtVfs::open(SliceRimIO::new(&ext_bytes)).unwrap();
-
-        let ext_options = CopyOptions {
-            overwrite_policy: OverwritePolicy::Error,
-            detect_case_collisions: true,
-            ..Default::default()
-        };
-
-        let report = copy_vfs(
-            &mut ext_vfs,
-            &mut ext_dst_vfs,
-            "/*",
-            "/",
-            &ext_options,
-            None,
-        )
-        .unwrap();
-        assert_eq!(report.files_copied, 2);
     }
 }

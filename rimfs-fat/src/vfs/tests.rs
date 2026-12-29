@@ -95,7 +95,7 @@ fn build_test_fat_image(meta: &FatMeta, extra_many_files: usize) -> Vec<u8> {
 }
 
 #[test]
-fn fat_vfs_parity_with_resolver_on_readonly_and_borrowed_backends() {
+fn fat_vfs_readonly_and_borrowed_backends() {
     let cases = [
         (
             "FAT32",

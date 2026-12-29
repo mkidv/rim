@@ -5,4 +5,3 @@
 pub mod adversarial;
 pub mod conformance;
 pub mod spec_compliance;
-pub mod vfs;

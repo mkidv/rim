@@ -625,10 +625,18 @@ pub(crate) fn inode_extents<IO: RimRead + ?Sized>(
 
     if i_flags & EXT_INODE_FLAG_EXTENTS != 0 {
         let extents = read_extents(io, meta, inode_buf)?;
+        let mut cursor = 0u64;
         for ext in extents {
             let logical_offset = ext.ee_block.get() as u64 * block_size;
             if logical_offset >= total_size {
                 break;
+            }
+            if logical_offset > cursor {
+                fs_extents.push(rimio::extent::IoExtent {
+                    logical_offset: cursor,
+                    source_offset: None,
+                    len: logical_offset - cursor,
+                });
             }
             let byte_len = ext.len() as u64 * block_size;
             let actual_len = core::cmp::min(byte_len, total_size - logical_offset);
@@ -641,6 +649,14 @@ pub(crate) fn inode_extents<IO: RimRead + ?Sized>(
                 logical_offset,
                 source_offset,
                 len: actual_len,
+            });
+            cursor = logical_offset.saturating_add(actual_len);
+        }
+        if cursor < total_size {
+            fs_extents.push(rimio::extent::IoExtent {
+                logical_offset: cursor,
+                source_offset: None,
+                len: total_size - cursor,
             });
         }
     } else {
@@ -944,7 +960,7 @@ mod tests {
             &mut io,
             &meta,
             &inode,
-            ((triple_indirect_start + 1) * 4096) as u64,
+            (triple_indirect_start as u64 + 1) * 4096,
         )
         .unwrap();
         assert_eq!(blocks[triple_indirect_start], 400);

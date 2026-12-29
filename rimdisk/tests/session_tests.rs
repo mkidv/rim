@@ -498,12 +498,13 @@ fn dropping_mounted_vfs_mut_with_dirty_active_batch_poisons_session() {
     assert!(session2.is_poisoned());
 }
 
-#[test]
-fn disk_session_with_explicit_4kn_sector_size_disambiguates_legacy_mbr() {
-    let sector_size = 4096u64;
-    let part_start_lba = 256u32; // 1 MiB at 4Kn (would be 128 KiB if misread as 512 B)
-    let part_sectors = 360u32; // 1.44 MiB
-    let total_sectors = (part_start_lba + part_sectors + 16) as usize;
+fn make_mbr_fat12_disk(
+    sector_size: u64,
+    part_start_lba: u32,
+    part_sectors: u32,
+    label: &str,
+) -> Vec<u8> {
+    let total_sectors = (part_start_lba + part_sectors + 64) as usize;
     let mut disk = vec![0u8; total_sectors * sector_size as usize];
     {
         let mut io = MemRimIO::new(&mut disk);
@@ -514,12 +515,19 @@ fn disk_session_with_explicit_4kn_sector_size_disambiguates_legacy_mbr() {
 
         let part_offset = part_start_lba as u64 * sector_size;
         let part_len = part_sectors as u64 * sector_size;
-        let meta = FatMeta::new_fat12(part_len, Some("MBR4K")).unwrap();
+        let meta = FatMeta::new_fat12(part_len, Some(label)).unwrap();
         let mut bounded = rimio::BoundedRimIO::new(&mut io, part_offset, part_len);
         FatFormatter::new(&mut bounded, &meta)
             .format(false)
             .unwrap();
     }
+    disk
+}
+
+#[test]
+fn disk_session_with_explicit_4kn_sector_size_disambiguates_legacy_mbr() {
+    // 1 MiB at 4Kn (would be 128 KiB if misread as 512 B)
+    let disk = make_mbr_fat12_disk(4096, 256, 360, "MBR4K");
 
     let opts = rimdisk::SessionOptions::new(SessionMode::ReadOnly).with_sector_size(4096);
     let mut session = DiskSession::from_vec_with_options(disk, opts).unwrap();
@@ -547,26 +555,7 @@ fn disk_session_detects_corrupted_gpt_and_valid_legacy_mbr() {
     assert!(matches!(err, DiskError::Partition(_)));
 
     // 2. Valid Legacy MBR with a FAT12 partition is detected and readable.
-    let part_start_lba = 2048u32;
-    let part_sectors = 2880u32; // 1.44 MiB
-    let total_sectors = (part_start_lba + part_sectors + 64) as usize;
-    let mut mbr_disk = vec![0u8; total_sectors * 512];
-    {
-        let mut io = MemRimIO::new(&mut mbr_disk);
-        let mut table = rimpart::mbr::Mbr::new_empty();
-        table.entries[0] =
-            rimpart::mbr::MbrEntry::new(0x80, [0; 3], 0x01, [0; 3], part_start_lba, part_sectors);
-        rimpart::mbr::write_mbr(&mut io, &table).unwrap();
-
-        let part_offset = part_start_lba as u64 * 512;
-        let part_len = part_sectors as u64 * 512;
-        let meta = FatMeta::new_fat12(part_len, Some("MBRFAT")).unwrap();
-        let mut bounded = rimio::BoundedRimIO::new(&mut io, part_offset, part_len);
-        FatFormatter::new(&mut bounded, &meta)
-            .format(false)
-            .unwrap();
-    }
-
+    let mbr_disk = make_mbr_fat12_disk(512, 2048, 2880, "MBRFAT");
     let mut session = DiskSession::from_vec(mbr_disk, SessionMode::ReadOnly, None).unwrap();
     assert!(session.is_partitioned());
     let summary = session.summarize_partitions().unwrap();

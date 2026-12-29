@@ -100,7 +100,7 @@ fn test_iso_files_dirs_and_joliet_rockridge() {
 
 #[cfg(feature = "std")]
 #[test]
-fn test_iso_streaming_inject_from_std_resolver() {
+fn test_iso_streaming_inject_from_std_vfs() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     std::fs::create_dir(root.join("docs")).unwrap();
