@@ -17,11 +17,11 @@ It establishes the unified contract implemented by all seven filesystem and arch
 
 ```mermaid
 graph TD
-    FS["FsFilesystem Trait"] --> FMT["FsFormatter<br/>(Initializes superblocks, FATs, MFTs)"]
+    FS["FsFilesystem / FsDriver"] --> FMT["FsFormatter<br/>(Initializes superblocks, FATs, MFTs)"]
     FS --> ALLOC["FsAllocator<br/>(Tracks clusters, blocks, extents)"]
-    FS --> INJ["FsTreeInjector<br/>(Recursive file, directory & symlink injection)"]
-    FS --> RES["FsTreeResolver<br/>(Rootless path traversal, stat & streaming)"]
-    FS --> CHK["FsChecker<br/>(Reachability graph & orphan detection)"]
+    FS --> INJ["FsTreeInjector<br/>(Recursive file, directory &amp; symlink injection)"]
+    FS --> VFS["FsVfs / FsVfsMut<br/>(Rootless streaming read, CRUD &amp; batch mode)"]
+    FS --> CHK["FsChecker<br/>(Reachability graph &amp; orphan detection)"]
 ```
 
 ### Implementing Drivers:
@@ -63,12 +63,12 @@ pub trait FsFilesystem<'a> {
     type Formatter: FsFormatter + 'a;
     type Injector: FsTreeInjector<Self::Handle> + 'a;
     type Checker: FsChecker + 'a;
-    type Resolver: FsTreeResolver + 'a;
+    type Vfs: FsVfs + 'a;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter;
     fn injector(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> FsInjectorResult<Self::Injector>;
     fn checker(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Checker;
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver;
+    fn vfs(io: &'a mut (dyn RimRead + 'a), meta: &'a Self::Meta) -> Self::Vfs;
     fn identifier() -> &'static str;
 }
 ```
@@ -100,7 +100,7 @@ let file_node = FsNode::new_file("config.toml", b"[rim]\nenabled = true\n".to_ve
 
 ## Cargo Features
 
-- **`std`** (default): Enables standard library integrations and host filesystem resolution (`StdResolver`).
+- **`std`** (default): Enables standard library integrations and root-confined host filesystem VFS (`StdVfs`).
 - **`alloc`**: Enables heap-based node graphs (`FsNode`), error allocations, and string formatting.
 - **`mem`**: Enables in-memory buffer utilities.
 - **`uefi`**: Enables bare-metal UEFI pre-boot integrations.

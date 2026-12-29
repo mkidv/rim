@@ -4,7 +4,9 @@ All notable changes to the **RIM** (Rust Image Maker) project will be documented
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-29
+
+> See [`docs/MIGRATION_0_12.md`](docs/MIGRATION_0_12.md) for a step-by-step migration guide from `0.11.x` (`*Resolver` / `StdInjector` / `copy_tree`) to `FsVfs`, `FsVfsMut`, `copy_vfs`, and `rimdisk::DiskSession`.
 
 ### Added
 

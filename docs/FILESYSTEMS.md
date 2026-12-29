@@ -6,7 +6,7 @@ This document provides the technical reference for the filesystem subsystem in R
 
 ## 1. Unified Filesystem Contracts (`rimfs-core`)
 
-Every storage driver in RIM implements the unified trait contract [`FsFilesystem`](../rimfs-core/src/filesystem.rs), which decouples storage generation, injection, directory traversal, and verification from underlying I/O:
+Every storage driver in RIM implements both the typed [`FsFilesystem`](../rimfs-core/src/filesystem.rs) lifecycle contract and the object-safe [`FsDriver`](../rimfs-core/src/vfs/driver.rs) / [`FsVfs`](../rimfs-core/src/vfs/mod.rs) / [`FsVfsMut`](../rimfs-core/src/vfs/mod.rs) virtual filesystem contract:
 
 ```rust
 pub trait FsFilesystem<'a> {
@@ -16,27 +16,27 @@ pub trait FsFilesystem<'a> {
     type Formatter: FsFormatter + 'a;
     type Injector: FsTreeInjector<Self::Handle> + 'a;
     type Checker: FsChecker + 'a;
-    type Resolver: FsTreeResolver + 'a;
+    type Vfs: FsVfs + 'a;
 
     fn formatter(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Formatter;
     fn injector(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> FsInjectorResult<Self::Injector>;
     fn checker(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Checker;
-    fn resolver(io: &'a mut (dyn RimIO + 'a), meta: &'a Self::Meta) -> Self::Resolver;
+    fn vfs(io: &'a mut (dyn RimRead + 'a), meta: &'a Self::Meta) -> Self::Vfs;
     fn identifier() -> &'static str;
 }
 ```
 
 ```mermaid
 graph TD
-    FS["FsFilesystem"] --> FMT["FsFormatter<br/>(Write superblocks, tables, root dirs)"]
-    FS --> INJ["FsTreeInjector<br/>(Ingest files, directories, symlinks, attrs)"]
-    FS --> RES["FsTreeResolver<br/>(Traverse paths, stat, stream file data)"]
-    FS --> CHK["FsChecker<br/>(Validate structures, detect orphans, verify bitmaps)"]
+    FS["FsFilesystem / FsDriver"] --> FMT["FsFormatter<br/>(Write superblocks, tables, root dirs)"]
+    FS --> INJ["FsTreeInjector<br/>(Batch ingest via inject_tree / inject_tree_from_vfs)"]
+    FS --> VFS["FsVfs / FsVfsMut<br/>(Streaming read, CRUD, batch mode, poison safety)"]
+    FS --> CHK["FsChecker<br/>(Read-only structural validation &amp; reachability)"]
 
     FMT --> IO["dyn RimIO"]
     INJ --> IO
-    RES --> IO
-    CHK --> IO
+    VFS --> R["dyn RimRead / dyn RimIO"]
+    CHK --> R
 ```
 
 ### Core Lifecycle Traits
@@ -46,11 +46,14 @@ graph TD
 2. **`FsAllocator`**:
    Manages free allocation units (`Unit`: cluster number, block index, or inode ID). Allocates contiguous or fragmented extents and marks allocation bitmaps or FAT chains.
 3. **`FsTreeInjector`**:
-   Recursively writes files, directories, symlinks, POSIX permission bits, DOS attributes, and nanosecond timestamps into the target filesystem structure.
-4. **`FsTreeResolver`**:
-   Provides rootless read-only navigation. Resolves path segments (handling case sensitivity or insensitivity), reads node attributes, and streams file contents without mounting.
+   Recursively writes files, directories, symlinks, POSIX permission bits, DOS attributes, and nanosecond timestamps into the target filesystem structure (including direct streaming from any `FsVfs` via `inject_tree_from_vfs`).
+4. **`FsVfs` & `FsVfsMut` (`rimfs-core::vfs`)**:
+   - **`FsVfs`**: Object-safe, `no_std + alloc` read-only interface (`capabilities`, `stat`, `read_dir`, `open_file` returning a bounded-memory `Box<dyn RimRead + '_>`, `read_symlink`). All sizes and offsets are `u64`.
+   - **`FsVfsMut`**: Interactive CRUD (`create_dir`, `write_file` with `WriteOptions { overwrite }`, `write_symlink`, `remove`, `rename`, `sync`) plus explicit batch mode (`begin_batch`, `commit_batch`, `abort_batch`) and `VfsMutationGuard` (`Ready` / `BatchActive` / `Poisoned`).
+   - **Shared Archive Mutation Core (`ArchiveMutationState`)**: Powers non-destructive `FsVfsMut` editing on `ZIP`, `TAR`, and `ISO 9660` via `PathIndex` remove/rename, a bounded 16 MiB `PayloadStore` (with optional external scratch `RimIO`), `O(k)` batch undo log, and `rebuild_to(&mut dyn RimIO)`.
+   - **`FsDriver` & `FsRegistry`**: Dynamic signature probing (`probe`) and driver opening without any global filesystem enum (`rimfs::default_registry()`).
 5. **`FsChecker`**:
-   Performs deep structural validation. Verifies boot signatures, checks checksums, evaluates allocation bitmaps against actual reachability, and flags unreferenced orphan clusters or cross-linked files.
+   Performs deep structural validation over `&mut dyn RimRead`. Verifies boot signatures, checks checksums, evaluates allocation bitmaps against actual reachability, and flags unreferenced orphan clusters or cross-linked files.
 
 ---
 

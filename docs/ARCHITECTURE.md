@@ -2,7 +2,7 @@
 
 **RIM (Rust Image Maker)** is a modular, pure-Rust toolkit and engine designed for **generating, manipulating, converting, verifying, and analyzing disk images and filesystems**.
 
-This document describes the high-level architecture, design philosophy, layered system decomposition, and runtime execution models across the 15 workspace crates.
+This document describes the high-level architecture, design philosophy, layered system decomposition, and runtime execution models across the 16 workspace crates.
 
 ---
 
@@ -17,7 +17,7 @@ RIM is built from first principles to address the limitations of legacy storage 
 - **Cross-Platform Determinism**:
   Identical layout specifications produce bit-for-bit or logically equivalent output regardless of whether RIM is executed on **Linux**, **macOS** (Apple Silicon or Intel), or **Windows**.
 - **Positioned, Streaming I/O Model**:
-  Storage operations are abstracted through [`RimIO`](../rimio/src/lib.rs), a random-access positioned I/O trait. This decouples storage logic from OS file descriptors and allows transparent execution over memory buffers, memory-mapped files, sparse page overlays, or bare-metal firmware.
+  Storage operations are abstracted through [`RimRead`](../rimio/src/lib.rs), [`RimWrite`](../rimio/src/lib.rs), and [`RimIO`](../rimio/src/lib.rs), a random-access positioned I/O family. Read-only probing, VFS reads, and integrity checks operate strictly on `RimRead` / `BoundedRimRead`, decoupling storage logic from OS file descriptors and allowing transparent execution over memory buffers, memory-mapped files, bounded sparse page overlays (`BorrowedOverlayRimIO`), or bare-metal firmware.
 - **Resource-Constrained & Bare-Metal Compatibility**:
   Core crates support `#![no_std]` and `alloc`-only execution. RIM can be compiled for native **UEFI firmware** (`x86_64-unknown-uefi`) and **WebAssembly** (`wasm32-unknown-unknown`), enabling in-browser disk generation at [mki.dev/rim](https://mki.dev/rim).
 
@@ -30,10 +30,11 @@ The RIM ecosystem is organized into seven decoupled, hierarchical layers:
 ```mermaid
 graph TD
     subgraph L6["Layer 6: CLI & User Interfaces"]
-        CLI["rimcli<br/>(rim binary: build, convert, check, copy, inspect)"]
+        CLI["rimcli<br/>(rim binary: build, convert, check, copy, inspect, ls/tree/cat/stat, shell)"]
     end
 
-    subgraph L5["Layer 5: Host System Interoperability"]
+    subgraph L5["Layer 5: Portable Session & Host Interop"]
+        DISK["rimdisk<br/>(DiskSession&lt;'a&gt;, SessionOptions, Sandbox Overlay, Archive Edit)"]
         HOST["rimhost<br/>(Windows PowerShell, Linux losetup, macOS diskutil)"]
     end
 
@@ -42,8 +43,8 @@ graph TD
     end
 
     subgraph L3["Layer 3: Filesystem & Archive Implementations"]
-        FS_FACADE["rimfs (Facade)"]
-        FAT["rimfs-fat<br/>(FAT12/16/32 & RimFAT)"]
+        FS_FACADE["rimfs (Facade &amp; FsRegistry)"]
+        FAT["rimfs-fat<br/>(FAT12/16/32 &amp; RimFAT)"]
         EXFAT["rimfs-exfat<br/>(ExFAT)"]
         EXT["rimfs-ext<br/>(Ext2/3/4)"]
         NTFS["rimfs-ntfs<br/>(NTFS 3.1)"]
@@ -53,22 +54,23 @@ graph TD
     end
 
     subgraph L2["Layer 2: Core Filesystem Abstractions"]
-        CORE["rimfs-core<br/>(FsFilesystem, FsFormatter, FsInjector, FsResolver, FsChecker)"]
+        CORE["rimfs-core<br/>(FsVfs, FsVfsMut, FsDriver, FsFilesystem, FsFormatter, FsTreeInjector, FsChecker)"]
     end
 
     subgraph L1["Layer 1: Partitioning & Virtual Disk Containers"]
-        PART["rimpart<br/>(MBR, GPT, gpt_stream)"]
+        PART["rimpart<br/>(MBR, GPT, gpt_stream, 512B/4Kn)"]
         IMG["rimimg<br/>(RAW, VHD, VMDK, VDI, QCOW2 dynamic sparse)"]
     end
 
     subgraph L0["Layer 0: Low-Level Storage & I/O Abstraction"]
-        IO["rimio<br/>(RimIO, FileRimIO, MemRimIO, MmapRimIO, OverlayRimIO, UefiRimIO)"]
+        IO["rimio<br/>(RimRead, RimWrite, RimIO, BoundedRimRead, BorrowedOverlayRimIO, FileRimIO, MemRimIO, MmapRimIO, UefiRimIO)"]
     end
 
+    CLI --> DISK
     CLI --> GEN
-    CLI --> FS_FACADE
-    CLI --> IMG
-    CLI --> PART
+    DISK --> FS_FACADE
+    DISK --> IMG
+    DISK --> PART
     GEN --> FS_FACADE
     GEN --> PART
     FS_FACADE --> FAT & EXFAT & EXT & NTFS & ISO & TAR & ZIP
@@ -83,13 +85,13 @@ graph TD
 
 | Layer | Crates | Primary Responsibility |
 |---|---|---|
-| **Layer 0: Storage & I/O** | [`rimio`](../rimio) | Positioned zero-allocation I/O primitives, streaming, copy-on-write sparse overlays (`OverlayRimIO`), and environment backends (`std`, `mem`, `mmap`, `uefi`). |
-| **Layer 1: Partitioning & Containers** | [`rimpart`](../rimpart), [`rimimg`](../rimimg) | MBR/GPT partition tables (including single-pass streaming GPT) and virtual machine disk container encap/decap (RAW, VHD, VMDK, VDI, QCOW2). |
-| **Layer 2: Core FS Abstractions** | [`rimfs-core`](../rimfs-core) | Core traits defining filesystem lifecycles: `FsFilesystem`, `FsFormatter`, `FsInjector`, `FsResolver`, `FsChecker`, along with allocation bitmaps and path trackers. |
-| **Layer 3: FS Implementations** | [`rimfs-*`](../rimfs), [`rimfs`](../rimfs) | Concrete drivers for 7 filesystem and archive formats, plus a unified facade with automatic format detection. |
+| **Layer 0: Storage & I/O** | [`rimio`](../rimio) | Positioned zero-allocation I/O primitives (`RimRead`, `RimWrite`, `RimIO`), read-only windows (`BoundedRimRead`), bounded copy-on-write sparse overlays (`BorrowedOverlayRimIO`), and environment backends (`std`, `mem`, `mmap`, `uefi`). |
+| **Layer 1: Partitioning & Containers** | [`rimpart`](../rimpart), [`rimimg`](../rimimg) | MBR/GPT partition tables (including single-pass streaming GPT and `512` B / `4Kn` scanning) and virtual machine disk container encap/decap (RAW, VHD, VMDK, VDI, QCOW2). |
+| **Layer 2: Core FS Abstractions** | [`rimfs-core`](../rimfs-core) | Object-safe `FsVfs` / `FsVfsMut` / `FsDriver` / `FsRegistry` contracts, `StdVfs`, `DryRunVfs`, `copy_vfs`, shared `ArchiveMutationState`, and lifecycle traits (`FsFilesystem`, `FsFormatter`, `FsTreeInjector`, `FsChecker`). |
+| **Layer 3: FS Implementations** | [`rimfs-*`](../rimfs), [`rimfs`](../rimfs) | Concrete drivers for 7 filesystem and archive formats, plus a unified facade with `default_registry()` signature probing. |
 | **Layer 4: Storage Synthesis** | [`rimgen`](../rimgen) | Declarative layout compiler parsing `layout.toml`, calculating partition boundaries/alignments, and orchestrating formatting and payload injection. |
-| **Layer 5: Host Interop** | [`rimhost`](../rimhost) | Native platform command generation for fallback host-level tooling (PowerShell Storage, `losetup`, `diskutil`). |
-| **Layer 6: Applications & CLI** | [`rimcli`](../rimcli) | Unified `rim` executable providing subcommands: `build`, `convert`, `check`, `inspect`, `partition`, and the universal rootless `copy` engine. |
+| **Layer 5: Portable Session & Host Interop** | [`rimdisk`](../rimdisk), [`rimhost`](../rimhost) | `no_std + alloc` `DiskSession<'a>` (container + partition + VFS lifecycle, `SessionOptions`, bounded sandbox, archive rebuilds, recursive nesting) and native platform command generation (`rimhost`). |
+| **Layer 6: Applications & CLI** | [`rimcli`](../rimcli) | Unified `rim` executable providing `build`, `convert`, `check`, `inspect`, `partition`, `ls`/`tree`/`cat`/`stat`, interactive `shell` (with optional `ratatui` TUI), and universal rootless `copy`. |
 
 ---
 
@@ -129,21 +131,21 @@ When transferring files between host and disk image partitions without root priv
 sequenceDiagram
     autonumber
     participant CLI as rim copy
-    participant Detect as rimimg / rimpart
-    participant Resolver as FsResolver (Source)
-    participant Injector as FsInjector (Destination)
-    participant CoW as OverlayRimIO (Optional --dry-run)
+    participant Session as rimdisk::DiskSession
+    participant SrcVfs as FsVfs (Source)
+    participant DstVfs as FsVfsMut / DryRunVfs (Destination)
+    participant CoW as BorrowedOverlayRimIO (Sandbox)
 
-    CLI->>Detect: Parse source & target (e.g. disk.img:1:/etc)
-    alt Dry-Run Mode
-        CLI->>CoW: Wrap destination partition with OverlayRimIO
+    CLI->>Session: Open source & target (e.g. disk.img:1:/etc)
+    alt Sandbox / Dry-Run Mode
+        Session->>CoW: Wrap destination backend with bounded CoW overlay
     end
-    CLI->>Resolver: Resolve source node & stream bytes
-    CLI->>Injector: Ingest directories, files, symlinks & metadata
-    alt Dry-Run Mode
-        CLI-->>CLI: Discard CoW overlay (Zero destination disk writes)
-    else Live Mode
-        CLI->>Injector: Commit allocations & flush partition
+    CLI->>SrcVfs: stat(), read_dir(), open_file() (bounded RimRead stream)
+    CLI->>DstVfs: copy_vfs(): create_dir, write_file, write_symlink, replace
+    alt Archive Destination (ZIP / TAR / ISO)
+        Session->>Session: edit_archive_file(): rebuild to .rim.tmp + sync_all + rename
+    else Block Filesystem Live Mode
+        DstVfs->>Session: Flush allocations & verify clean MutationState
     end
 ```
 
@@ -182,8 +184,10 @@ graph LR
 For exhaustive implementation details on each subsystem, consult the specialized architecture guides:
 
 - **[Filesystem Engines & Contracts (`docs/FILESYSTEMS.md`)](FILESYSTEMS.md)**:
-  Exhaustive specification of `rimfs-core` traits (`FsFilesystem`, `FsFormatter`, `FsInjector`, `FsResolver`, `FsChecker`) and internal architecture of the 7 filesystem and archive drivers (FAT/RimFAT, ExFAT, EXT2/3/4, NTFS 3.1, ISO 9660, TAR, ZIP).
+  Exhaustive specification of `rimfs-core` traits (`FsVfs`, `FsVfsMut`, `FsDriver`, `FsFilesystem`, `FsFormatter`, `FsTreeInjector`, `FsChecker`) and internal architecture of the 7 filesystem and archive drivers (FAT/RimFAT, ExFAT, EXT2/3/4, NTFS 3.1, ISO 9660, TAR, ZIP).
 - **[Containers, Partitions & Storage I/O (`docs/CONTAINERS.md`)](CONTAINERS.md)**:
-  Technical details of the `RimIO` abstraction layer, `OverlayRimIO` copy-on-write engine, MBR/GPT and streaming partition tables (`rimpart`), and virtual machine disk container formats (`rimimg`: RAW, VHD, VMDK, VDI, QCOW2 dynamic sparse allocator).
-- **[Synthesis & Transfer Engine (`docs/SYNTHESIS_AND_TRANSFER.md`)](SYNTHESIS_AND_TRANSFER.md)**:
-  Declarative image synthesis with `rimgen`, partition alignment and auto-sizing algorithms, the universal rootless `rim copy` transfer engine, and `rimhost` platform integration.
+  Technical details of the `RimRead`/`RimWrite`/`RimIO` abstraction layer, `BoundedRimRead`, `BorrowedOverlayRimIO` bounded sandbox engine, MBR/GPT (`512` B & `4Kn`) partition tables (`rimpart`), and virtual machine disk container formats (`rimimg`).
+- **[Synthesis, Session & Transfer Engine (`docs/SYNTHESIS_AND_TRANSFER.md`)](SYNTHESIS_AND_TRANSFER.md)**:
+  Declarative image synthesis with `rimgen`, portable `rimdisk::DiskSession` & `SessionOptions`, universal rootless `rim copy` / `rim shell`, and `rimhost` platform integration.
+- **[Migration Guide 0.11.x → 0.12.0 (`docs/MIGRATION_0_12.md`)](MIGRATION_0_12.md)**:
+  Step-by-step guide for migrating from removed `*Resolver` / `StdInjector` / `copy_tree` APIs to `FsVfs`, `FsVfsMut`, `copy_vfs`, and `DiskSession`.

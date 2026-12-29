@@ -99,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **`iso`** (default): Enables ISO 9660, Joliet, Rock Ridge, and El Torito.
 - **`tar`** (default): Enables POSIX UStar TAR archive support.
 - **`zip`** (default): Enables PKWARE ZIP & ZIP64 support.
-- **`std`** (default): Enables host OS filesystem walking (`StdResolver`).
+- **`std`** (default): Enables host OS filesystem VFS (`StdVfs`).
 - **`alloc`**: Enables heap-dependent features in `no_std` environments.
 - **`uefi`**: Enables bare-metal UEFI firmware integration.
 
