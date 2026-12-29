@@ -215,21 +215,31 @@ impl<E> PathIndex<E> {
             return Err("destination parent is not a directory");
         }
 
-        // Collect all entry keys in the moved subtree
-        let moved_keys: Vec<String> = self
-            .entries
-            .range(from_norm.to_string()..)
-            .take_while(|(k, _)| k.as_str() == from_norm || k.starts_with(&prefix))
-            .map(|(k, _)| k.clone())
-            .collect();
+        // Collect all entry keys in the moved subtree.
+        // Scan the exact source key separately from the contiguous `from_norm/` prefix range
+        // because sibling keys like `foo-bar` sort between `foo` and `foo/file` (`'-' < '/'`).
+        let mut moved_keys: Vec<String> = Vec::new();
+        if self.entries.contains_key(from_norm) {
+            moved_keys.push(from_norm.to_string());
+        }
+        moved_keys.extend(
+            self.entries
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, _)| k.clone()),
+        );
 
         // Collect all directory child-map keys in the moved subtree
-        let moved_dir_keys: Vec<String> = self
-            .children
-            .range(from_norm.to_string()..)
-            .take_while(|(k, _)| k.as_str() == from_norm || k.starts_with(&prefix))
-            .map(|(k, _)| k.clone())
-            .collect();
+        let mut moved_dir_keys: Vec<String> = Vec::new();
+        if self.children.contains_key(from_norm) {
+            moved_dir_keys.push(from_norm.to_string());
+        }
+        moved_dir_keys.extend(
+            self.children
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(k, _)| k.clone()),
+        );
 
         // Detach from old parent
         let (src_parent, src_name) = match from_norm.rsplit_once('/') {
@@ -362,5 +372,34 @@ mod tests {
         assert_eq!(index.remove_entry("moved/sub"), Ok(Some(2)));
         assert_eq!(index.remove_entry("moved"), Ok(Some(1)));
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn test_path_index_rename_subtree_with_hyphen_sibling() {
+        let mut index: PathIndex<u32> = PathIndex::new();
+        index.insert_with_kind("foo", 1, true);
+        index.insert_with_kind("foo-bar", 2, false);
+        index.insert_with_kind("foo/file", 3, false);
+        index.insert_with_kind("foo/nested", 4, true);
+        index.insert_with_kind("foo/nested/item", 5, false);
+
+        index.rename_subtree("foo", "renamed").unwrap();
+
+        assert!(!index.contains_path("foo"));
+        assert!(!index.contains_path("foo/file"));
+        assert!(!index.contains_path("foo/nested/item"));
+        assert_eq!(index.get("foo-bar"), Some(&2));
+        assert_eq!(index.get("renamed"), Some(&1));
+        assert_eq!(index.get("renamed/file"), Some(&3));
+        assert_eq!(index.get("renamed/nested"), Some(&4));
+        assert_eq!(index.get("renamed/nested/item"), Some(&5));
+        assert_eq!(
+            index.children("renamed").unwrap(),
+            vec!["file".to_string(), "nested".to_string()]
+        );
+        assert_eq!(
+            index.children("renamed/nested").unwrap(),
+            vec!["item".to_string()]
+        );
     }
 }

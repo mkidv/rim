@@ -865,3 +865,54 @@ fn disk_session_edit_archive_to_rebuilds_zip_tar_and_iso_and_passes_external_too
         }
     }
 }
+
+#[test]
+fn edit_archive_file_uses_exclusive_temp_and_preserves_existing_rim_tmp() {
+    use rimfs::core::injector::FsTreeInjector;
+    use rimfs::core::resolver::FsNode;
+    use rimio::SliceRimIO;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("sample.zip");
+    let legacy_tmp = tmp.path().join("sample.zip.rim.tmp");
+    std::fs::write(&legacy_tmp, b"sentinel-unrelated-file").unwrap();
+
+    // Create a minimal valid ZIP archive on disk
+    let mut zip_buf = vec![0u8; 64 * 1024];
+    {
+        let meta = rimfs::zip::ZipMeta::new(zip_buf.len() as u64, None).unwrap();
+        let mut io = MemRimIO::new(&mut zip_buf);
+        let mut inj = rimfs::zip::ZipInjector::new(&mut io, &meta).unwrap();
+        let mut tree = FsNode::Container {
+            children: vec![FsNode::new_file("hello.txt", b"v1".to_vec())],
+            attr: FileAttributes::new_dir(),
+        };
+        inj.inject_tree(&mut tree).unwrap();
+        inj.flush().unwrap();
+    }
+    std::fs::write(&zip_path, &zip_buf).unwrap();
+
+    let mut session = DiskSession::open(&zip_path, SessionMode::ReadWrite).unwrap();
+    session
+        .edit_archive_file(|vfs| {
+            let mut data = SliceRimIO::new(b"v2-updated");
+            vfs.write_file(
+                "/hello.txt",
+                &mut data,
+                10,
+                &FileAttributes::new_file(),
+                true,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Existing `.rim.tmp` sibling must remain completely untouched
+    assert_eq!(
+        std::fs::read(&legacy_tmp).unwrap(),
+        b"sentinel-unrelated-file"
+    );
+    // Archive itself must contain the updated payload
+    let got = session.read_file(None, "/hello.txt").unwrap();
+    assert_eq!(got, b"v2-updated");
+}

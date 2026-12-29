@@ -1002,26 +1002,50 @@ impl<'a> DiskSession<'a> {
             "edit_archive_file requires a host file session opened via DiskSession::open",
         ))?;
 
-        let mut tmp_name = target_path
+        let base_name = target_path
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_default();
-        tmp_name.push(".rim.tmp");
-        let tmp_path = target_path.with_file_name(tmp_name);
+        let pid = std::process::id();
+        static TMP_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-        let rebuild_res = (|| -> DiskResult<u64> {
-            let mut tmp_file = OpenOptions::new()
+        // Exclusively create a unique sibling temp file (`create_new(true)` = O_CREAT | O_EXCL)
+        // so we never follow an existing symlink or truncate an unrelated `.rim.tmp` file.
+        let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            let mut tmp_name = base_name.clone();
+            tmp_name.push(alloc::format!(".rim.{pid}.{seq}.tmp"));
+            let candidate = target_path.with_file_name(tmp_name);
+            match OpenOptions::new()
                 .read(true)
                 .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(DiskError::from(err)),
+            }
+        }
+        let (tmp_path, mut tmp_file) = created.ok_or_else(|| {
+            DiskError::from(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique temporary sibling file",
+            ))
+        })?;
+
+        let rebuild_res = (|| -> DiskResult<u64> {
             let written = {
                 let mut tmp_io = rimio::prelude::StdRimIO::new(&mut tmp_file);
                 self.edit_archive_to(None, &mut tmp_io, f)?
             };
             tmp_file.set_len(written)?;
             tmp_file.sync_all()?;
+            drop(tmp_file);
             Ok(written)
         })();
 

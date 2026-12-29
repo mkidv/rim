@@ -236,12 +236,26 @@ impl<IO: RimIO> ExFatVfs<IO> {
     }
 
     fn read_dir_raw(&mut self, dir_cluster: u32) -> FsVfsResult<(ExFatHandle, Vec<u8>)> {
+        let (is_contiguous, data_len) = self
+            .dir_streams
+            .iter()
+            .find(|(c, _, _)| *c == dir_cluster)
+            .map(|(_, contig, len)| (*contig, *len))
+            .unwrap_or((false, 0));
+
         let mut chain_clusters = Vec::new();
-        let mut cursor = ClusterCursor::new(&self.meta, dir_cluster);
-        cursor.for_each_cluster(&mut self.io, |_io, c| {
-            chain_clusters.push(c);
-            Ok(())
-        })?;
+        if is_contiguous && dir_cluster >= ExFatMeta::FIRST_CLUSTER {
+            let count = data_len.div_ceil(self.meta.unit_size()).max(1) as u32;
+            for i in 0..count {
+                chain_clusters.push(dir_cluster + i);
+            }
+        } else {
+            let mut cursor = ClusterCursor::new(&self.meta, dir_cluster);
+            cursor.for_each_cluster(&mut self.io, |_io, c| {
+                chain_clusters.push(c);
+                Ok(())
+            })?;
+        }
         let cs = self.meta.unit_size() as usize;
         let mut buf = vec![0u8; chain_clusters.len() * cs];
         for (i, &c) in chain_clusters.iter().enumerate() {
@@ -264,7 +278,17 @@ impl<IO: RimIO> ExFatVfs<IO> {
         let cs = self.meta.unit_size() as usize;
         let need_clusters = buf.len().div_ceil(cs).max(1) as u64;
         let cur_clusters = handle.cluster_chain.total_units();
+        let was_contiguous = self
+            .dir_streams
+            .iter()
+            .find(|(c, _, _)| *c == handle.cluster_id)
+            .is_some_and(|(_, contig, _)| *contig);
         if cur_clusters < need_clusters {
+            if was_contiguous {
+                return Err(FsVfsError::Unsupported(
+                    "Growing a contiguous (NoFatChain) exFAT directory is not yet supported",
+                ));
+            }
             let extra = self.allocate_clusters(need_clusters - cur_clusters)?;
             handle.cluster_chain.extend(&extra.cluster_chain);
         }
@@ -288,8 +312,10 @@ impl<IO: RimIO> ExFatVfs<IO> {
                 self.io.zero_at(run_offset, run_bytes as u64)?;
             }
         }
-        let mut fd = FatDriver::new(&self.meta);
-        fd.write_run_list(&mut self.io, &handle.cluster_chain)?;
+        if !was_contiguous {
+            let mut fd = FatDriver::new(&self.meta);
+            fd.write_run_list(&mut self.io, &handle.cluster_chain)?;
+        }
         Ok(())
     }
 

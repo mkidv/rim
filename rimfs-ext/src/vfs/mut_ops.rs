@@ -397,7 +397,20 @@ impl<IO: RimIO> ExtVfs<IO> {
         allocator: &mut ExtAllocator<'_>,
         ino: u32,
     ) -> FsVfsResult<()> {
-        let inode_buf = read_ops::read_inode(&mut self.io, &self.meta, ino)?;
+        let mut inode_buf = read_ops::read_inode(&mut self.io, &self.meta, ino)?;
+        {
+            let (hdr, _) = ExtInodeHeader::mut_from_prefix(&mut inode_buf)
+                .map_err(|_| FsVfsError::Corrupted("Truncated inode"))?;
+            let is_dir = (hdr.i_mode.get() & 0xF000) == 0x4000;
+            let links = hdr.i_links_count.get();
+            // For non-directory inodes with remaining hard links, only decrement i_links_count
+            // and keep the inode and its data blocks intact for the surviving links.
+            if !is_dir && links > 1 {
+                hdr.i_links_count = (links - 1).into();
+                utils::write_inode(&mut self.io, &self.meta, ino, &inode_buf)?;
+                return Ok(());
+            }
+        }
         let blocks = self.collect_inode_physical_blocks(&inode_buf)?;
         allocator
             .blocks
